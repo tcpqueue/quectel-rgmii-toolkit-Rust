@@ -32,6 +32,21 @@ const {spawn} = require('node:child_process');
         }).on('error',reject);
       });
       assert.equal(page.status,200);assert(page.body.includes('loginLanguage'));
+      if (run===0) {
+        // Fill the handshake budget, then let the queued requests proceed.
+        const clients=Array.from({length:35},()=>require('node:net').connect(18443,'127.0.0.1'));
+        try {
+          await Promise.all(clients.map(s=>new Promise((resolve,reject)=>s.once('connect',resolve).once('error',reject))));
+          await new Promise(resolve=>setTimeout(resolve,300));
+          assert(clients.every(s=>!s.destroyed),'TLS overload should wait in the listen queue');
+          clients.slice(0,32).forEach(s=>s.destroy());
+          const status=await new Promise((resolve,reject)=>{
+            https.get('https://127.0.0.1:18443/login.html',{agent:false,ca:fs.readFileSync(path.join(dir,'ca-cert.pem'))},
+              response=>{response.resume();resolve(response.statusCode);}).on('error',reject);
+          });
+          assert.equal(status,200,'TLS must accept after a slot opens');
+        } finally {clients.forEach(s=>s.destroy());}
+      }
       const state = names.map(name => ({bytes:fs.readFileSync(path.join(dir,name+'.pem'),'utf8'), mtime:fs.statSync(path.join(dir,name+'.pem')).mtimeMs}));
       if (previous) assert.deepEqual(state,previous,'restart must reuse certificates without writes');
       previous = state;

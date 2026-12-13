@@ -95,6 +95,8 @@ struct Runtime {
     error: String,
     deadline: Option<Instant>,
     touched: bool,
+    unlocked: bool,
+    failures: u32,
 }
 struct State {
     settings: Settings,
@@ -262,6 +264,8 @@ impl CellLock {
                     .filter(|r| r.auto_unlock)
                     .map(|_| Instant::now() + GUARD),
                 touched: true,
+                unlocked: false,
+                failures: 0,
                 error: String::new(),
             };
         }
@@ -269,24 +273,30 @@ impl CellLock {
         self.changed.notify_one();
         Ok(json!({"ok":true,"response":response,"warning":warning,"cell_lock":self.snapshot()}))
     }
-    pub fn start(self: &Arc<Self>, at: At) {
+    pub fn start(self: &Arc<Self>, at: At, arbiter: Arc<tokio::sync::Mutex<()>>) {
         let this = self.clone();
         tokio::spawn(async move {
             at.wait_ready().await;
-            this.restore(&at).await;
+            {
+                let _guard = arbiter.lock().await;
+                this.restore(&at).await;
+            }
             loop {
-                let active = this
+                let wait = this
                     .state
                     .lock()
                     .unwrap()
                     .runtime
                     .iter()
-                    .any(|r| r.deadline.is_some());
-                if active {
-                    tokio::select! { _ = tokio::time::sleep(Duration::from_secs(5)) => (), _ = this.changed.notified() => () }
+                    .filter(|r| r.deadline.is_some())
+                    .map(|r| Duration::from_secs((5u64 << r.failures.min(4)).min(60)))
+                    .min();
+                if let Some(delay) = wait {
+                    tokio::select! { _ = tokio::time::sleep(delay) => (), _ = this.changed.notified() => () }
                 } else {
                     this.changed.notified().await;
                 }
+                let _guard = arbiter.lock().await;
                 this.check(&at).await;
             }
         });
@@ -316,6 +326,8 @@ impl CellLock {
                 phase: "persistent",
                 error,
                 touched: true,
+                unlocked: false,
+                failures: 0,
                 deadline: rule.auto_unlock.then(|| Instant::now() + GUARD),
             };
         }
@@ -359,7 +371,9 @@ impl CellLock {
                     rule.enabled = false;
                 }
                 let saved = self.persist(next).await;
-                let unlocked = run_lock(at, radio, &format!("{prefix}0")).await.is_ok();
+                let already_unlocked = self.state.lock().unwrap().runtime[radio].unlocked;
+                let unlocked =
+                    already_unlocked || run_lock(at, radio, &format!("{prefix}0")).await.is_ok();
                 at.invalidate().await;
                 let mut state = self.state.lock().unwrap();
                 let r = &mut state.runtime[radio];
@@ -369,6 +383,8 @@ impl CellLock {
                     r.error.clear();
                 } else {
                     r.phase = "fallback_error";
+                    r.unlocked = unlocked;
+                    r.failures = r.failures.saturating_add(1);
                     r.error = if saved.is_err() {
                         "Cannot disable persistent cell lock"
                     } else {
@@ -379,6 +395,29 @@ impl CellLock {
             }
         }
     }
+}
+/// A missing/invalid AT response cannot establish a lost data session.
+pub(crate) fn session_down(raw: &str) -> bool {
+    if !parser::ok(raw) || !raw.lines().any(|line| line.trim() == "OK") || dialed(raw) {
+        return false;
+    }
+    let mut seen = false;
+    for line in raw.lines().filter_map(|l| l.trim().strip_prefix("+QMAP:")) {
+        let f = parser::fields(line);
+        if !f.first().is_some_and(|v| v.eq_ignore_ascii_case("WWAN")) {
+            continue;
+        }
+        if f.len() < 5
+            || f[2] != "0"
+            || f[1].parse::<u8>().is_err()
+            || !matches!(f[3].as_str(), "IPV4" | "IPV6")
+            || !(f[4].is_empty() || f[4].parse::<IpAddr>().is_ok_and(|ip| ip.is_unspecified()))
+        {
+            return false;
+        }
+        seen = true;
+    }
+    seen
 }
 pub(crate) fn dialed(raw: &str) -> bool {
     parser::ok(raw)

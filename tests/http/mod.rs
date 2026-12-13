@@ -43,21 +43,37 @@ async fn sms_send_segments_acknowledgements_and_storage_validation() {
     )
     .await;
     assert_eq!(response.status(), 400);
+    let bank =
+        "+SASTORE: SM\n+CMGL: 1,0,,23\n00000D91683108108300F0000862908021436500044F60597D\nOK";
+    app.at
+        .overrides
+        .lock()
+        .unwrap()
+        .insert("sms".into(), bank.into());
+    let list = sms_data(
+        &app,
+        &Params(
+            [
+                ("action".to_owned(), "list".to_owned()),
+                ("force".to_owned(), "1".to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(list["messages"][0]["storage"], "SM", "{list}");
+    let id = list["messages"][0]["fingerprint"].as_str().unwrap();
+    let form = format!("action=delete_indices&storage=SM&indices=1&fingerprints={id}");
     app.at.trace.lock().unwrap().clear();
     assert_eq!(
-        call(
-            &app,
-            "/api/sms_data",
-            "action=delete_indices&storage=SM&indices=1",
-            &token
-        )
-        .await
-        .status(),
+        call(&app, "/api/sms_data", &form, &token).await.status(),
         200
     );
     assert_eq!(
         *app.at.trace.lock().unwrap(),
-        ["AT+CPMS=\"SM\"", "AT+CMGD=1"]
+        [crate::at::SMS_LIST, "AT+CPMS=\"SM\"", "AT+CMGD=1"]
     );
     app.at.trace.lock().unwrap().clear();
     assert_eq!(
@@ -764,4 +780,61 @@ async fn at_queue_shows_running_waiting_and_finished_commands() {
         "manual_at",
         "GET"
     ));
+}
+
+#[tokio::test]
+async fn concurrent_nr_locks_never_persist_together() {
+    let (app, _dir) = application();
+    let freq = Params::parse(
+        "",
+        "action=freq_lock_set&entries=633984%3A30&persistence=persistent&guard=0",
+    )
+    .unwrap();
+    let cell=Params::parse("","action=lock_nr_manual&pci=0&earfcn=633984&scs=30&band=78&persistence=persistent&auto_unlock=1").unwrap();
+    let (a, b) = tokio::join!(biased; network(&app,&freq),network(&app,&cell));
+    assert_ne!(a.is_ok(), b.is_ok());
+    assert_ne!(
+        app.freq_lock.persistent(),
+        app.cell_lock.snapshot()["radios"][1]["persistent"] == true
+    );
+}
+
+#[tokio::test]
+async fn repeated_dashboard_reads_share_all_three_queries() {
+    let (app, _dir) = application();
+    for _ in 0..6 {
+        dashboard(&app, &Params::parse("", "").unwrap())
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        *app.at.trace.lock().unwrap(),
+        [
+            crate::at::DASHBOARD,
+            crate::at::AMBR_QNWCFG,
+            crate::at::AMBR_C5GQOS
+        ]
+    );
+}
+
+#[tokio::test]
+async fn stale_sms_selection_never_reaches_the_modem() {
+    let (app, _dir) = application();
+    let token = app.auth.create();
+    let r = call(
+        &app,
+        "/api/sms_data",
+        "action=delete_indices&storage=ME&indices=1&fingerprints=stale",
+        &token,
+    )
+    .await;
+    assert!(r.status().is_client_error());
+    assert!(
+        !app.at
+            .trace
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.contains("CMGD"))
+    );
 }

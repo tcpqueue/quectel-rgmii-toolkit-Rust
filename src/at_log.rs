@@ -14,6 +14,7 @@ use std::{
 pub const KEEP_MS: u64 = 30_000;
 /// Bounds memory if something floods the port within the window.
 const MAX_DONE: usize = 100;
+const MAX_DONE_BYTES: usize = 256 * 1024;
 /// Longer responses (an SMS list) are cut; the page only needs to show what came back.
 const RESPONSE_BYTES: usize = 16 * 1024;
 pub const FILE: &str = "/tmp/simpleadmin-at-queue.json";
@@ -90,16 +91,12 @@ fn status(result: &anyhow::Result<String>) -> &'static str {
         Err(_) => "failed",
     }
 }
-fn cut(mut text: String) -> (String, bool) {
-    if text.len() <= RESPONSE_BYTES {
-        return (text, false);
-    }
-    let mut end = RESPONSE_BYTES;
+fn cut(text: &str) -> (String, bool) {
+    let mut end = RESPONSE_BYTES.min(text.len());
     while !text.is_char_boundary(end) {
-        end -= 1
+        end -= 1;
     }
-    text.truncate(end);
-    (text, true)
+    (text[..end].to_owned(), end != text.len())
 }
 impl AtLog {
     /// A request entered the worker's queue; the id follows it to the port and back.
@@ -140,17 +137,21 @@ impl AtLog {
         self.changed.notify_one();
     }
     pub fn finished(&self, id: u64, result: &anyhow::Result<String>, at: Stamp) {
+        let error_text;
         let text = match result {
-            Ok(raw) => raw.clone(),
-            Err(error) => format!("{error:#}"),
+            Ok(raw) => raw.as_str(),
+            Err(error) => {
+                error_text = format!("{error:#}");
+                &error_text
+            }
         };
         self.finish(id, status(result), text, at)
     }
     /// The caller stopped waiting before the worker reached the request, so it was skipped.
     pub fn cancelled(&self, id: u64, at: Stamp) {
-        self.finish(id, "cancelled", String::new(), at)
+        self.finish(id, "cancelled", "", at)
     }
-    fn finish(&self, id: u64, status: &'static str, text: String, at: Stamp) {
+    fn finish(&self, id: u64, status: &'static str, text: &str, at: Stamp) {
         let mut s = self.state.lock().unwrap();
         let item = if s.running.as_ref().is_some_and(|item| item.id == id) {
             s.running.take()
@@ -172,8 +173,16 @@ impl AtLog {
             item.response = Some(response);
             item.truncated = truncated;
             s.done.push_back(item);
-            while s.done.len() > MAX_DONE {
-                s.done.pop_front();
+            let cost = |entry: &Item| {
+                entry.command.capacity() + entry.response.as_ref().map_or(0, String::capacity)
+            };
+            let mut bytes = s.done.iter().map(cost).sum::<usize>();
+            while s.done.len() > MAX_DONE || bytes > MAX_DONE_BYTES {
+                if let Some(old) = s.done.pop_front() {
+                    bytes -= cost(&old);
+                } else {
+                    break;
+                }
             }
         }
         drop(s);
@@ -209,18 +218,42 @@ impl AtLog {
             "done": s.done.iter().rev().collect::<Vec<_>>(),
         })
     }
-    /// Keeps `path` in step with the queue: after a change (batched for 300 ms) and every few
-    /// seconds, so finished commands also leave the file once they are older than 30 s.
+    /// Coalesce bursts and wake once at expiry. An empty queue has no periodic writer.
     pub fn start_writer(self: &Arc<Self>, path: PathBuf) {
         let this = self.clone();
         tokio::spawn(async move {
-            let mut last = String::new();
             loop {
-                let _ = tokio::time::timeout(Duration::from_secs(5), this.changed.notified()).await;
                 tokio::time::sleep(Duration::from_millis(300)).await;
-                let text = this.snapshot(Stamp::now()).to_string();
-                if text != last && write(&path, &text).is_ok() {
-                    last = text;
+                // Consume notifications already reflected by this snapshot.
+                use futures_util::FutureExt;
+                let _ = this.changed.notified().now_or_never();
+                let pending = this.changed.notified();
+                let log = this.clone();
+                let file = path.clone();
+                let result = tokio::task::spawn_blocking(move || {
+                    let data = log.snapshot(Stamp::now());
+                    let expires = log
+                        .state
+                        .lock()
+                        .unwrap()
+                        .done
+                        .front()
+                        .and_then(|e| e.finished)
+                        .map(|t| t + Duration::from_millis(KEEP_MS + 1));
+                    write(&file, &data.to_string()).map(|_| expires)
+                })
+                .await;
+                let expiry = match result {
+                    Ok(Ok(deadline)) => deadline,
+                    _ => Some(Instant::now() + Duration::from_secs(30)),
+                };
+                if let Some(at) = expiry {
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(at.into()) => {},
+                        _ = pending => {},
+                    }
+                } else {
+                    pending.await;
                 }
             }
         });
@@ -367,4 +400,18 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
+}
+
+#[test]
+fn log_keeps_only_the_visible_prefix() {
+    let log = AtLog::default();
+    for _ in 0..100 {
+        let id = log.queued("sample", Stamp::now());
+        log.finished(id, &Ok("x".repeat(512 * 1024)), Stamp::now());
+    }
+    let s = log.state.lock().unwrap();
+    let texts = s.done.iter().filter_map(|x| x.response.as_ref());
+    assert!(texts.clone().all(|t| t.len() == RESPONSE_BYTES));
+    assert!(!s.done.is_empty());
+    assert!(texts.map(String::capacity).sum::<usize>() <= MAX_DONE_BYTES);
 }

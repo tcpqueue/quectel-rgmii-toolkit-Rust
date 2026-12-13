@@ -98,7 +98,7 @@ fn trim_cache(cache: &mut HashMap<String, Entry>, keep: &str) {
 }
 
 fn cacheable(command: &str) -> bool {
-    if command == SMS_LIST {
+    if matches!(command, SMS_LIST | AMBR_QNWCFG | AMBR_C5GQOS) {
         return true;
     }
     static ALLOWED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -417,6 +417,9 @@ impl At {
         force: bool,
     ) -> Result<(String, Option<Instant>)> {
         let response = self.fetch(command, force).await?;
+        if response == policy::PENDING {
+            return Ok((response, None));
+        }
         let updated = self
             .cache
             .lock()
@@ -818,6 +821,8 @@ mod tests {
     #[test]
     fn only_known_queries_are_refreshed_and_cache_bytes_are_bounded() {
         assert!(cacheable(DASHBOARD));
+        assert!(cacheable(AMBR_QNWCFG) && cacheable(AMBR_C5GQOS));
+        assert!(!cacheable(r#"AT+QNWCFG="nr5g_ambr",1"#));
         assert!(cacheable(SIGNAL));
         assert!(cacheable(SMS_LIST));
         assert!(cacheable("AT+QNWPREFCFG=\"nr5g_band\""));

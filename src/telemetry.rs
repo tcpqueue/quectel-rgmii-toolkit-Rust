@@ -177,13 +177,17 @@ struct History {
     traffic: Ring<Traffic, 150>,
     traffic_sampler: TrafficSampler,
     sampled: Option<Instant>,
+    parsed: Option<Value>,
     ip: String,
     /// First failed probe of the outage in progress. Monotonic, so a clock set after boot
     /// neither starts the watchdog early nor stretches an outage.
     fail_since: Option<Instant>,
+    last_probe: Option<Instant>,
 }
 pub struct Monitor {
     pub events: Arc<crate::events::Events>,
+    probe_now: tokio::sync::Notify,
+    pub(crate) probe_completed: tokio::sync::Notify,
     stream: String,
     history: Mutex<History>,
     schedule: tokio::sync::watch::Sender<Schedule>,
@@ -259,6 +263,8 @@ impl Monitor {
             .unwrap_or_default();
         Arc::new(Self {
             events,
+            probe_now: Default::default(),
+            probe_completed: Default::default(),
             stream: format!("{:016x}", rand::random::<u64>()),
             history: Mutex::new(History {
                 target,
@@ -277,7 +283,9 @@ impl Monitor {
                 traffic: Ring::new(Traffic::default()),
                 traffic_sampler: TrafficSampler::default(),
                 sampled: None,
+                parsed: None,
                 fail_since: None,
+                last_probe: None,
             }),
             schedule: tokio::sync::watch::Sender::new(schedule),
             mock,
@@ -291,8 +299,18 @@ impl Monitor {
     }
     /// Records one dashboard answer. Each modem answer is counted once, whether it came from
     /// the background sampler or from a page refresh.
-    pub fn observe(&self, raw: &str, stamp: Option<Instant>) {
-        let Some(stamp) = stamp else { return };
+    pub fn observe(&self, raw: &str, stamp: Option<Instant>) -> Value {
+        let Some(stamp) = stamp else {
+            return parser::dashboard(raw);
+        };
+        {
+            let h = self.history.lock().unwrap();
+            if h.sampled == Some(stamp)
+                && let Some(data) = &h.parsed
+            {
+                return data.clone();
+            }
+        }
         let data = parser::dashboard(raw);
         let mut counters = None;
         if !raw.contains("ERROR") && parser::text(&data, "nr_rx_human") != "-" {
@@ -324,8 +342,9 @@ impl Monitor {
         {
             let mut history = self.history.lock().unwrap();
             if history.sampled.is_some_and(|last| stamp <= last) {
-                return;
+                return data;
             }
+            history.parsed = Some(data.clone());
             history.sampled = Some(stamp);
             history.signal.add(Signal { time, values });
             if let Some(point) =
@@ -340,6 +359,7 @@ impl Monitor {
         if !raw.contains("ERROR") {
             self.events.observe_dashboard(&data);
         }
+        data
     }
     pub fn start(self: &Arc<Self>, at: At) {
         let this = self.clone();
@@ -363,7 +383,9 @@ impl Monitor {
                     continue;
                 }
                 match at.fetch_stamped(crate::at::DASHBOARD, true).await {
-                    Ok((raw, stamp)) => this.observe(&raw, stamp),
+                    Ok((raw, stamp)) => {
+                        this.observe(&raw, stamp);
+                    }
                     Err(_) => this.history.lock().unwrap().signal.add(Signal {
                         time: now(),
                         values: [i16::MIN; 5],
@@ -512,6 +534,7 @@ impl Monitor {
                     if generation == h.generation {
                         sample.jitter =
                             adjacent_jitter(h.ping.last(), &sample, current.ping_ms() * 3 / 2);
+                        h.last_probe = Some(started.into_std());
                         h.ip = ip;
                         h.ping.add(sample);
                         if sample.status == 0 {
@@ -523,67 +546,84 @@ impl Monitor {
                     generation == h.generation
                 };
                 if recorded {
+                    this.probe_completed.notify_one();
                     this.events
                         .observe_probe(sample.status == 0, time, started.into_std());
                 }
+                // A slow schedule still needs one confirmation at the event threshold.
+                // No extra wakeups during an established outage.
+                let confirm = Duration::from_millis(crate::events::OUTAGE_REPORT_MS);
+                let wait = if this.history.lock().unwrap().fail_since == Some(started.into_std()) {
+                    interval.min(confirm)
+                } else {
+                    interval
+                };
                 tokio::select! {
-                    _ = tokio::time::sleep_until(started + interval) => {}
+                    _ = tokio::time::sleep_until(started + wait) => {}
+                    _ = this.probe_now.notified() => {}
                     changed = schedule.changed() => if changed.is_err() { return },
                 }
             }
         });
     }
     fn keep_ping_client_on_error(err: &surge_ping::SurgeError) -> bool {
-    match err {
-        surge_ping::SurgeError::NetworkError => true,
-        surge_ping::SurgeError::IOError(io_err) => {
-            if matches!(
-                io_err.kind(),
-                std::io::ErrorKind::NetworkUnreachable
-                    | std::io::ErrorKind::HostUnreachable
-                    | std::io::ErrorKind::AddrNotAvailable
-            ) {
-                return true;
+        match err {
+            // Receiver exited and dropped the outstanding reply. Recreate on the next tick.
+            surge_ping::SurgeError::NetworkError => false,
+            surge_ping::SurgeError::IOError(io_err) => {
+                if matches!(
+                    io_err.kind(),
+                    std::io::ErrorKind::NetworkUnreachable
+                        | std::io::ErrorKind::HostUnreachable
+                        | std::io::ErrorKind::AddrNotAvailable
+                ) {
+                    return true;
+                }
+                #[cfg(unix)]
+                if let Some(code) = io_err.raw_os_error()
+                    && matches!(
+                        code,
+                        libc::ENETUNREACH
+                            | libc::EHOSTUNREACH
+                            | libc::ENETDOWN
+                            | libc::EADDRNOTAVAIL
+                    )
+                {
+                    return true;
+                }
+                false
             }
-            #[cfg(unix)]
-            if let Some(code) = io_err.raw_os_error()
-                && matches!(
-                    code,
-                    libc::ENETUNREACH | libc::EHOSTUNREACH | libc::ENETDOWN | libc::EADDRNOTAVAIL
-                )
-            {
-                return true;
-            }
-            false
+            _ => false,
         }
-        _ => false,
     }
-}
 
-/// Latest latency probe result, or `None` while the probe is switched off.
+    /// Latest latency probe result, or `None` while the probe is switched off.
     pub fn connected(&self) -> Option<bool> {
         let schedule = self.schedule();
         if !schedule.ping_enabled {
             return None;
         }
-        let fresh = (schedule.ping_ms() * 5 / 2).max(5000);
+        let h = self.history.lock().unwrap();
         Some(
-            self.history
-                .lock()
-                .unwrap()
-                .ping
-                .last()
-                .is_some_and(|p| p.status == 0 && now().saturating_sub(p.time) < fresh),
+            h.last_probe.is_some_and(|t| {
+                t.elapsed().as_millis() < u128::from((schedule.ping_ms() * 5 / 2).max(5000))
+            }) && h.ping.last().is_some_and(|p| p.status == 0),
         )
     }
-    /// How long the latency probe has been failing: `Some(0)` while it succeeds, `None` while
-    /// it is switched off. The watchdog acts on this.
-    pub fn outage_ms(&self) -> Option<u64> {
+    /// No sample, successful probe, and failing probe must remain distinguishable.
+    /// The first failure's monotonic timestamp also identifies this particular outage.
+    pub fn failure(&self) -> Option<(Instant, Instant, bool)> {
         if !self.schedule().ping_enabled {
             return None;
         }
-        let since = self.history.lock().unwrap().fail_since;
-        Some(since.map_or(0, |t| t.elapsed().as_millis() as u64))
+        let h = self.history.lock().unwrap();
+        Some((h.fail_since?, h.last_probe?, h.ping.last()?.status == 1))
+    }
+    pub fn probe_generation(&self) -> u64 {
+        self.history.lock().unwrap().generation
+    }
+    pub fn request_probe(&self) {
+        self.probe_now.notify_one();
     }
     pub fn traffic_rates(&self) -> Value {
         let history = self.history.lock().unwrap();
@@ -612,7 +652,10 @@ impl Monitor {
             h.ping.count = 0;
             h.ip.clear();
             h.fail_since = None;
+            h.last_probe = None;
+            drop(h);
             self.events.reset_probe();
+            self.schedule.send_modify(|_| {});
         }
         result?;
         Ok(())
@@ -638,6 +681,13 @@ impl Monitor {
         let target = self.history.lock().unwrap().target.clone();
         let result = self.persist(&target, schedule).await?;
         if result.is_ok() || result.as_ref().is_err_and(|e| e.committed) {
+            if self.schedule().ping_enabled != schedule.ping_enabled {
+                let mut h = self.history.lock().unwrap();
+                h.fail_since = None;
+                h.last_probe = None;
+                h.generation += 1;
+                self.events.reset_probe();
+            }
             self.schedule.send_replace(schedule);
         }
         result?;

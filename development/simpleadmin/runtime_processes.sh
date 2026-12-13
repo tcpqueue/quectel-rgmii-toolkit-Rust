@@ -30,6 +30,7 @@ stop_runtime_kind() {
         runtime_birth="$(awk '{print $22}' "/proc/$runtime_target/stat" 2>/dev/null || true)"
         [ -n "$runtime_birth" ] || continue
         [ "$(runtime_kind "$runtime_target" || true)" = "$1" ] || continue
+        [ "$(awk '{print $22}' "/proc/$runtime_target/stat" 2>/dev/null || true)" = "$runtime_birth" ] || continue
         echo "[信息] 停止已核对的 $1 进程: pid=$runtime_target"
         kill "$runtime_target" 2>/dev/null || true
         sleep 1

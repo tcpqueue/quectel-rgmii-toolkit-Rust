@@ -87,6 +87,12 @@ async function run(raw) {
     assert.equal(sockets(child.pid),1);
     fs.writeFileSync(fault,'1');
     await until(telemetry,x=>last(x)?.status==='unavailable','receive error recorded');
+    const firstFault=last(await telemetry()).time;
+    fs.unlinkSync(fault);
+    const nextProbe=await until(telemetry,x=>last(x)?.time>firstFault,'first sample after receiver exit');
+    assert.equal(last(nextProbe).status,'ok','receiver must be recreated on the very next probe');
+    fs.writeFileSync(fault,'1');
+    await until(telemetry,x=>last(x)?.status==='unavailable','repeated receive fault');
     const c0 = ticks(child.pid), t0 = performance.now();
     await delay(3200);
     const cpu = 100*(ticks(child.pid)-c0)/hz/((performance.now()-t0)/1000);

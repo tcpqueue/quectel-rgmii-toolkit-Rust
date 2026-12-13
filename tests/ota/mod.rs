@@ -31,11 +31,10 @@ fn tar(entries: &[(&str, u8, u32, &[u8])]) -> Vec<u8> {
     out
 }
 fn gzip(data: &[u8]) -> Vec<u8> {
-    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3];
-    out.extend(miniz_oxide::deflate::compress_to_vec(data, 6));
-    out.extend(0u32.to_le_bytes());
-    out.extend((data.len() as u32).to_le_bytes());
-    out
+    use std::io::Write;
+    let mut stream = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    stream.write_all(data).unwrap();
+    stream.finish().unwrap()
 }
 fn package() -> Vec<u8> {
     gzip(&tar(&[
@@ -143,12 +142,10 @@ fn manifests_need_a_trusted_signature() {
 
 #[test]
 fn archives_only_unpack_plain_files_inside_development() {
-    let entries = gunzip(&package(), 1 << 20).unwrap();
-    let listed = untar(&entries).unwrap();
-    assert_eq!(listed.len(), 4);
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("development/stale")).unwrap();
-    extract(&listed, dir.path()).unwrap();
+    let extract = |data: &[u8]| unpack(data, dir.path(), 1 << 20);
+    assert_eq!(extract(&package()).unwrap(), 4);
     assert!(!dir.path().join("development/stale").exists());
     assert_eq!(
         std::fs::read(
@@ -190,14 +187,26 @@ fn archives_only_unpack_plain_files_inside_development() {
     ] {
         let mut list = required.to_vec();
         list.push(bad);
-        assert!(untar(&tar(&list)).is_err(), "{}", bad.0);
+        assert!(extract(&gzip(&tar(&list))).is_err(), "{}", bad.0);
     }
-    assert!(untar(&tar(&required[..2])).is_err());
+    assert!(extract(&gzip(&tar(&required[..2]))).is_err());
     let mut corrupt = tar(&required);
     corrupt[10] ^= 1;
-    assert!(untar(&corrupt).is_err());
-    assert!(gunzip(b"not gzip at all, really", 100).is_err());
-    assert!(gunzip(&package(), 100).is_err());
+    assert!(extract(&gzip(&corrupt)).is_err());
+    assert!(extract(b"not gzip at all, really").is_err());
+    assert!(unpack(package().as_slice(), dir.path(), 100).is_err());
+    let mut invalid_crc = package();
+    let pos = invalid_crc.len() - 8;
+    invalid_crc[pos] ^= 1;
+    assert!(extract(&invalid_crc).is_err());
+    assert_eq!(
+        std::fs::read(
+            dir.path()
+                .join("development/simpleadmin/simpleadmin-httpd.armv7")
+        )
+        .unwrap(),
+        b"ELF"
+    );
 }
 
 #[test]
@@ -220,12 +229,22 @@ fn system_tar_packages_are_readable() {
         .status();
     let Ok(status) = status else { return };
     assert!(status.success());
-    let tar = gunzip(&std::fs::read(&archive).unwrap(), 1 << 20).unwrap();
-    let entries = untar(&tar).unwrap();
-    assert!(
-        entries
-            .iter()
-            .any(|e| e.path.ends_with(long) && e.data == b"x")
+    let target = tempfile::tempdir().unwrap();
+    unpack(
+        std::fs::File::open(archive).unwrap(),
+        target.path(),
+        1 << 20,
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(
+            target
+                .path()
+                .join("development/simpleadmin/www/js/pages")
+                .join(long)
+        )
+        .unwrap(),
+        b"x"
     );
 }
 

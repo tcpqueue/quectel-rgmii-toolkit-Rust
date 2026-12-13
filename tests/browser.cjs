@@ -80,6 +80,17 @@ const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
           await page.evaluate(()=>scrollTo(0,0));
           await page.screenshot({path:path.join(docs,'mobile.png')});
         }
+        const tiles=await page.locator('.art-health-item, .art-stat').evaluateAll(cards=>cards.map(card=>{
+          const icon=card.querySelector('.art-health-label .art-stat-icon svg')?.getBoundingClientRect();
+          const bounds=card.getBoundingClientRect();
+          const value=card.querySelector('strong, .art-connection-state').getBoundingClientRect();
+          return icon && [Math.round(icon.x-bounds.x),Math.round(icon.y-bounds.y),icon.bottom <= value.top];
+        }));
+        assert.equal(tiles.length,8);
+        assert(tiles.every(t=>t && t[2] && Math.abs(t[0]-tiles[0][0])<=1 && Math.abs(t[1]-tiles[0][1])<=1),
+          language+' '+width+' icon alignment '+JSON.stringify(tiles));
+        const fits=await page.locator('.art-connection-state span').evaluate(label=>label.scrollWidth<=label.clientWidth+1 && label.clientHeight<=parseFloat(getComputedStyle(label).lineHeight)+1);
+        assert(fits,language+' '+width+' connection label must fit on one line');
         const overflow = await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1);
         assert(!overflow, `${language} ${width}: horizontal overflow`);
         const painted = await page.locator('#monitorApp canvas').evaluateAll(canvases => canvases.map(canvas => {

@@ -95,13 +95,13 @@ const {chromium} = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
     await page.locator('#networkModeCell').selectOption('NR5G-SA');
     await page.locator('#saElementsCell input[aria-label="EARFCN"]').fill('633984');await page.locator('#saElementsCell input[aria-label="PCI"]').fill('0');
     await page.locator('#saElementsCell select').selectOption('30');await page.locator('#saElementsCell input[aria-label="band"]').fill('78');
-    await page.getByRole('button',{name:'锁定NR5G-SA小区',exact:true}).click();await page.waitForFunction(()=>SimpleAdmin.Vue.apps['#networkApp'].lockRadios[1]?.persistent===true);
+    await page.getByRole('button',{name:'持久锁定 NR5G-SA 小区',exact:true}).click();await page.waitForFunction(()=>SimpleAdmin.Vue.apps['#networkApp'].lockRadios[1]?.persistent===true);
     assert(fs.existsSync(path.join(temp,'cell-lock.json')));
     await page.waitForFunction(()=>!SimpleAdmin.Vue.apps['#networkApp'].showModal);
     for(const language of ['zh-CN','en']){await page.evaluate(lang=>SimpleAdmin.Lang.setLanguage(lang),language);for(const width of [1440,390,320]){await page.setViewportSize({width,height:1000});await page.waitForTimeout(250);assert(!(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1)),`${language}/${width}: locks overflow`);}}
     await page.evaluate(()=>SimpleAdmin.Lang.setLanguage('zh-CN'));await page.setViewportSize({width:1440,height:1000});
     await page.locator('.sa-lock-policy').scrollIntoViewIfNeeded();await page.screenshot({path:path.join(temp,'cell-lock.png'),fullPage:true});
-    await page.locator('.sa-lock-status').filter({hasText:'NR5G-SA'}).getByRole('button',{name:'取消锁频',exact:true}).click();await page.waitForFunction(()=>SimpleAdmin.Vue.apps['#networkApp'].lockRadios[1]?.persistent===false);
+    await page.locator('.sa-lock-status').filter({hasText:'NR5G-SA'}).getByRole('button',{name:'解锁',exact:true}).click();await page.waitForFunction(()=>SimpleAdmin.Vue.apps['#networkApp'].lockRadios[1]?.persistent===false);
     assert.equal(JSON.parse(fs.readFileSync(path.join(temp,'cell-lock.json'),'utf8')).rules[1],null);
     assert.deepEqual(errors,[]);
     console.log(JSON.stringify({result:'passed',languages:2,viewports:4,platforms:6,cellLocks:'passed',baseline:'passed',retry:'passed',dedup:'passed',screenshots:temp}));

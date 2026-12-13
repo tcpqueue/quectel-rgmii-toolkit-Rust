@@ -37,7 +37,7 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright');
     }
     await page.setViewportSize({width:1440,height:1000});await page.locator('[data-page-link="cells"]').click();await page.waitForFunction(()=>SimpleAdmin.Vue.apps['#networkApp']?._initialized);
     await page.evaluate(()=>SimpleAdmin.Vue.apps['#networkApp'].requestCellLock({action:'lock_nr_manual',pci:'0',earfcn:'633984',scs:'30',band:'78',persistence:'persistent',auto_unlock:'1'}));
-    const labels={'en':'Persistent cell lock','zh-CN':'持久化锁频'};
+    const labels={'en':'Persistent lock','zh-CN':'持久锁定'};
     for(const [language,label] of Object.entries(labels)){
       await page.evaluate(lang=>SimpleAdmin.Lang.setLanguage(lang),language);
       await page.waitForFunction(label=>document.querySelectorAll('.sa-lock-status')[1].textContent.includes(label),label);

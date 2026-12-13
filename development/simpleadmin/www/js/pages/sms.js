@@ -54,6 +54,7 @@ function fetchSMS() {
     smsAutoRefreshIntervalMs: 5000,
     smsListSignature: '',
     smsIndexSignature: '',
+    smsMetaSignature: '',
     smsPendingData: null,
     smsPendingIndexSignature: '',
     smsPendingListSignature: '',
@@ -70,6 +71,7 @@ function fetchSMS() {
       this.messageIndices = [];
       this.smsListSignature = '';
       this.smsIndexSignature = '';
+      this.smsMetaSignature = '';
       this.resetSMSPendingRefresh();
       this.activeMessageIndex = null;
       this.setMessageDetailOpenState(false);
@@ -115,25 +117,26 @@ function fetchSMS() {
           msg.text || '',
           msg.indices || [],
           Array.isArray(msg.textLines) ? msg.textLines : [],
-          msg.storage || 'ME'
+          msg.storage || 'ME', msg.fingerprint
         );
       });
 
       this.smsListSignature = this.makeSMSListSignature(data);
       this.smsIndexSignature = this.makeSMSIndexSignature(data);
+      this.smsMetaSignature = this.makeSMSMetaSignature(data);
       this.resetSMSPendingRefresh();
       this.restoreSelectionByKeys(selectedKeys);
       this.restoreActiveMessageByKey(activeKey);
       this.syncSelectAllCheckbox();
     },
 
-    pushSMSMessage(sender, date, text, indices, textLines = [], storage = 'ME') {
+    pushSMSMessage(sender, date, text, indices, textLines = [], storage = 'ME', fingerprint = '') {
       const normalizedText = this.normalizeMessageText(text);
       const lines = this.normalizeMessageLines(normalizedText, textLines);
       this.messageIndices.push(indices);
       this.senders.push(sender);
       this.dates.push(this.formatDate(date));
-      this.messages.push({ text: normalizedText, lines, sender, date, indices, storage });
+      this.messages.push({ text: normalizedText, lines, sender, date, indices, storage, fingerprint });
     },
 
     normalizeMessageText(text) {
@@ -208,7 +211,7 @@ function fetchSMS() {
     messageKey(message, sender, dateText) {
       if (!message) return '';
       const indices = Array.isArray(message.indices) ? message.indices.join(',') : '';
-      return [message.storage || 'ME', indices, sender || message.sender || '', dateText || '', message.text || ''].join('|');
+      return [message.storage || 'ME', indices, message.fingerprint || '', sender || message.sender || '', dateText || '', message.text || ''].join('|');
     },
 
     currentMessageKey(index) {
@@ -258,6 +261,9 @@ function fetchSMS() {
         this.stopSMSAutoRefresh();
         this.closeMessageDetail();
       });
+      document.addEventListener('visibilitychange', () => {
+        if (!document.hidden && this.isSMSPageActive() && this.smsSettingsLoaded) this.autoRefreshSMS();
+      });
       window.addEventListener('keydown', (event) => {
         if (event.key === 'Escape' && this.activeMessageIndex !== null) {
           this.closeMessageDetail();
@@ -293,9 +299,9 @@ function fetchSMS() {
         this.stopSMSAutoRefresh();
         return;
       }
-      if (this.smsAutoRefreshInFlight || this.isLoading) return;
+      if (document.hidden || this.smsAutoRefreshInFlight || this.isLoading) return;
       this.smsAutoRefreshInFlight = true;
-      SimpleAdmin.Api.smsData({ action: 'list_meta', force: '1' })
+      SimpleAdmin.Api.smsData({ action: 'list_meta' })
         .then((data) => {
           if (data.disabled) {this.smsEnabled=false;this.stopSMSAutoRefresh();this.clearData();return null;}
           if (!this.isSMSPageActive()) return null;
@@ -311,6 +317,7 @@ function fetchSMS() {
 
     makeSMSMetaSignature(data) {
       return JSON.stringify((data.messages || []).map((msg) => [
+        msg.fingerprint || '',
         msg.storage || 'ME',
         msg.sender || '',
         msg.date || '',
@@ -323,7 +330,7 @@ function fetchSMS() {
 
     handlePolledSMSMeta(data) {
       const indexSignature = this.makeSMSIndexSignature(data);
-      if (indexSignature === this.smsIndexSignature) {
+      if (indexSignature === this.smsIndexSignature && this.makeSMSMetaSignature(data) === this.smsMetaSignature) {
         this.resetSMSPendingRefresh();
         return null;
       }
@@ -345,19 +352,19 @@ function fetchSMS() {
       if (incompleteMultipart && waited < this.smsPendingMaxWaitMs) return null;
       if (this.smsPendingStableCount < this.smsStablePollsRequired && waited < this.smsPendingMaxWaitMs) return null;
 
-      return this.fetchStableSMSList(this.smsPendingIndexSignature);
+      return this.fetchStableSMSList(this.smsPendingIndexSignature, metaSignature);
     },
 
-    fetchStableSMSList(expectedIndexSignature) {
+    fetchStableSMSList(expectedIndexSignature, expectedMeta) {
       return SimpleAdmin.Api.smsData({ action: 'list', force: '1' })
         .then((data) => {
           if (!this.isSMSPageActive()) return;
           const indexSignature = this.makeSMSIndexSignature(data);
-          if (indexSignature === this.smsIndexSignature) {
+          if (indexSignature === this.smsIndexSignature && this.makeSMSMetaSignature(data) === this.smsMetaSignature) {
             this.resetSMSPendingRefresh();
             return;
           }
-          if (expectedIndexSignature && indexSignature !== expectedIndexSignature) {
+          if (indexSignature !== expectedIndexSignature || this.makeSMSMetaSignature(data) !== expectedMeta) {
             this.smsPendingData = data;
             this.smsPendingIndexSignature = indexSignature;
             this.smsPendingListSignature = this.makeSMSMetaSignature(data);
@@ -421,18 +428,12 @@ function fetchSMS() {
         return;
       }
 
-      const isAllSelected = this.selectedMessages.length === this.messages.length;
-      if (isAllSelected) {
-        this.deleteAllSMS();
-        return;
-      }
-
       const banks = new Map();
       this.selectedMessages.forEach((index) => {
         const message = this.messages[index];
         const storage = message.storage || 'ME';
         if (!banks.has(storage)) banks.set(storage, []);
-        banks.get(storage).push(...message.indices);
+        banks.get(storage).push(message);
       });
 
       if (banks.size === 0) {
@@ -441,20 +442,19 @@ function fetchSMS() {
       }
 
       try {
-        for (const [storage, indices] of banks) {
-          await SimpleAdmin.Api.smsData({ action: 'delete_indices', storage, indices: indices.join(',') });
+        for (const [storage, messages] of banks) {
+          await SimpleAdmin.Api.smsData({
+            action: 'delete_indices', storage,
+            indices: messages.flatMap(message => message.indices).join(','),
+            fingerprints: messages.map(message => message.fingerprint).join(',')
+          });
         }
+      } catch (error) {
+        this.showNotification(error.message || '删除失败，正在刷新短信', 'warning');
       } finally {
         this.selectedMessages = [];
         this.requestSMS({ force: true });
       }
-    },
-
-    deleteAllSMS() {
-      SimpleAdmin.Api.smsData({ action: 'delete_all' })
-        .finally(() => {
-          this.init();
-        });
     },
 
     async sendSMS() {

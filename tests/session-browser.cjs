@@ -34,7 +34,7 @@ async function freePort() {
    // Only same-site paths are followed after login; "/\host" counts as another host.
    await login(page,language,'/\\example.com');
    assert.equal(new URL(page.url()).host,new URL(base).host);
-   await page.waitForFunction(title=>document.title.startsWith(title),say('首页','Home'));
+   await page.waitForFunction(title=>document.title.startsWith(title),say('总览','Overview'));
    await page.locator('.sa-menu-link[data-page-link="lan"]').click();
    await page.waitForFunction(title=>document.title.startsWith(title),say('网络功能','Network features'));
    // Back and forward switch the page once, not once per history event.

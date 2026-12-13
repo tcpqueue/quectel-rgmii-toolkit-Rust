@@ -91,10 +91,8 @@ pub async fn serve(app: Arc<App>) -> Result<()> {
     let permits = Arc::new(tokio::sync::Semaphore::new(32));
     let router = app.router();
     loop {
+        let permit = permits.clone().acquire_owned().await?;
         let (stream, peer) = crate::http::accept(&listener).await;
-        let Ok(permit) = permits.clone().try_acquire_owned() else {
-            continue;
-        };
         let acceptor = acceptor.clone();
         let router = crate::http::with_peer(router.clone(), peer);
         tokio::spawn(async move {

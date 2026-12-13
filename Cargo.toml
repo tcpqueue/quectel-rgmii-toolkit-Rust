@@ -1,6 +1,6 @@
 [package]
 name = "simpleadmin-httpd"
-version = "0.4.12"
+version = "0.4.13"
 edition = "2024"
 rust-version = "1.90"
 license = "MIT"
@@ -42,10 +42,11 @@ hmac = "0.12"
 sha2 = "0.10"
 base64 = "0.22"
 ring = "0.17"
-miniz_oxide = "0.8"
+flate2 = "1"
+
+tempfile = "3"
 
 [dev-dependencies]
-tempfile = "3"
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 tokio-tungstenite = "0.29"

@@ -26,15 +26,78 @@ function Log([string]$Message) {
 }
 
 function AdbCommand([string[]]$Arguments, [switch]$Quiet) {
-    $ErrorActionPreference = 'Continue'
-    $prefix = @()
-    if ($serial) { $prefix = @('-s', $serial) }
-    $lines = @(& $adb @prefix @Arguments 2>&1 | ForEach-Object {
-        $line = $_.ToString()
-        if (-not $Quiet) { Log $line }
-        $line
-    })
-    [pscustomobject]@{ Code = $LASTEXITCODE; Lines = $lines }
+    if ($serial) { $Arguments = @('-s', $serial) + $Arguments }
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $adb
+    # Quote each Windows argument separately, including trailing backslashes.
+    $info.Arguments = ($Arguments | ForEach-Object {
+        '"' + (($_ -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
+    }) -join ' '
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $info.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $process = New-Object System.Diagnostics.Process
+    $process.StartInfo = $info
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    $limit = if ($Arguments -contains 'push' -or ($Arguments -match 'install_simpleadmin_rust.sh')) { 900000 } else { 60000 }
+    $started = $false
+    try {
+        $started = $process.Start()
+        $streams = foreach ($reader in @($process.StandardOutput, $process.StandardError)) {
+            $buffer = New-Object 'char[]' 4096
+            [pscustomobject]@{
+                Reader = $reader
+                Buffer = $buffer
+                Task = $reader.ReadAsync($buffer, 0, $buffer.Length)
+                Partial = ''
+            }
+        }
+        $lines = New-Object 'System.Collections.Generic.List[string]'
+        $remaining = 524288
+        while ($true) {
+            if ($timer.ElapsedMilliseconds -ge $limit) { throw 'ADB 操作超时，请检查设备连接。' }
+            $active = $false
+            $progress = $false
+            foreach ($stream in $streams) {
+                if ($null -eq $stream.Task) { continue }
+                $active = $true
+                if (-not $stream.Task.IsCompleted) { continue }
+                $progress = $true
+                $n = $stream.Task.GetAwaiter().GetResult()
+                $parts = ($stream.Partial + [string]::new($stream.Buffer, 0, $n)) -split '\r?\n'
+                $stream.Task = $null
+                $count = $parts.Length
+                if ($n -gt 0) {
+                    $stream.Task = $stream.Reader.ReadAsync($stream.Buffer, 0, $stream.Buffer.Length)
+                    $stream.Partial = ''
+                    if ($parts[-1].Length -lt 16384) {
+                        $stream.Partial = $parts[-1]
+                        $count--
+                    }
+                }
+                for ($i = 0; $i -lt $count; $i++) {
+                    $line = $parts[$i]
+                    if ($line.Length -eq 0) { continue }
+                    if ($remaining -lt $line.Length -or $lines.Count -ge 16384) { throw 'ADB 返回数据过多，操作已停止。' }
+                    $remaining -= $line.Length
+                    if (-not $Quiet) { Log $line }
+                    $lines.Add($line)
+                }
+            }
+            if (-not $active -and $process.HasExited) { break }
+            if (-not $progress) { Start-Sleep -Milliseconds 25 }
+        }
+        [pscustomobject]@{ Code = $process.ExitCode; Lines = $lines.ToArray() }
+    } finally {
+        if ($started -and -not $process.HasExited) {
+            $process.Kill()
+            $null = $process.WaitForExit(2000)
+        }
+        $process.Dispose()
+    }
 }
 
 function RequireAdb([string[]]$Arguments) {
@@ -84,8 +147,8 @@ function WriteInstallCredentials([string]$Json) {
     $process.StartInfo = $info
     try {
         $null = $process.Start()
-        $stdout = $process.StandardOutput.ReadToEndAsync()
-        $stderr = $process.StandardError.ReadToEndAsync()
+        $stdout = $process.StandardOutput.BaseStream.CopyToAsync([IO.Stream]::Null)
+        $stderr = $process.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
         $bytes = [Text.Encoding]::UTF8.GetBytes($Json)
         $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
         $process.StandardInput.Close()

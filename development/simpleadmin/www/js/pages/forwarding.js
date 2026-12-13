@@ -120,8 +120,9 @@
       init() {
         this.refresh();
         const start=()=>{if (!this.timer) this.timer=setInterval(()=>this.refresh(),5000);};
-        const sync=()=>{const page=document.querySelector('[data-page="notify"]');if(page && page.classList.contains('active')){this.refresh();start();}else{clearInterval(this.timer);this.timer=null;}};
+        const sync=()=>{const page=document.querySelector('[data-page="notify"]');if(!document.hidden && page && page.classList.contains('active')){this.refresh();start();}else{clearInterval(this.timer);this.timer=null;}};
         global.addEventListener('simpleadmin:page-changed',sync);
+        document.addEventListener('visibilitychange',sync);
         global.addEventListener('simpleadmin:sms-settings',()=>this.refresh());
         global.addEventListener('simpleadmin:language-changed',()=>{this.language=root.Lang.getCurrentLanguage();});
         sync();

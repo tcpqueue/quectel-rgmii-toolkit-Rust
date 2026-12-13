@@ -49,7 +49,7 @@ async fn sim_forwarding_splits_messages_and_never_sends_when_disabled_or_looping
         state.settings.enabled = true;
         state.settings.channels[5] = c.clone();
     }
-    f.send_sim(&c, &note, RETRY_WINDOW, 0).await.unwrap();
+    f.send_sim(&c, &note, RETRY_WINDOW, 0, 0).await.unwrap();
     assert!(
         at.trace
             .lock()
@@ -62,7 +62,7 @@ async fn sim_forwarding_splits_messages_and_never_sends_when_disabled_or_looping
     assert!(f.client.get().is_none());
     at.trace.lock().unwrap().clear();
     note.sender = c.number.clone();
-    assert!(f.send_sim(&c, &note, RETRY_WINDOW, 0).await.is_err());
+    assert!(f.send_sim(&c, &note, RETRY_WINDOW, 0, 0).await.is_err());
     assert!(
         !at.trace
             .lock()
@@ -73,7 +73,7 @@ async fn sim_forwarding_splits_messages_and_never_sends_when_disabled_or_looping
     f.sms_settings(false, false).await.unwrap();
     at.trace.lock().unwrap().clear();
     assert!(
-        f.send_sim(&c, &notification(), RETRY_WINDOW, 0)
+        f.send_sim(&c, &notification(), RETRY_WINDOW, 0, 0)
             .await
             .is_err()
     );
@@ -590,4 +590,42 @@ async fn damaged_settings_file_is_rewritten_even_with_default_values() {
     let first = std::fs::metadata(&path).unwrap().modified().unwrap();
     loaded.save(Settings::default()).await.unwrap();
     assert_eq!(first, std::fs::metadata(&path).unwrap().modified().unwrap());
+}
+
+#[tokio::test]
+async fn disabled_notices_cannot_requeue_after_a_late_503() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (f, _dir) = forwarder();
+    let mut settings = Settings::default();
+    settings.channels[4].enabled = true;
+    settings.channels[4].url = format!("http://{}/hook", listener.local_addr().unwrap());
+    settings.outage_enabled = true;
+    settings.outage_platforms = vec!["webhook".into()];
+    f.save(settings.clone()).await.unwrap();
+    assert_eq!(
+        f.notify_outage(Outage {
+            lost: 1_760_000_000_000,
+            restored: 1_760_000_185_000
+        }),
+        1
+    );
+    let toggle = async {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0; 4096];
+        assert!(socket.read(&mut buf).await.unwrap() > 0);
+        settings.outage_enabled = false;
+        f.save(settings).await.unwrap();
+        socket
+            .write_all(b"HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(f.deliver_next(), toggle);
+    })
+    .await
+    .unwrap();
+    let s = f.state.lock().unwrap();
+    assert!(!s.settings.outage_enabled && s.queue.is_empty());
 }

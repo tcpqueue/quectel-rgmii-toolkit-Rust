@@ -1178,11 +1178,7 @@ fn is_internal_apn(name: &str) -> bool {
 }
 
 fn kbps_to_mbps(kbps: u64) -> u64 {
-    if kbps == 0 {
-        0
-    } else {
-        (kbps + 500) / 1000
-    }
+    if kbps == 0 { 0 } else { (kbps + 500) / 1000 }
 }
 
 fn parse_qci(s: &str) -> Option<u8> {
@@ -1255,9 +1251,7 @@ fn pick_ambr<'a>(cands: &'a [AmbrEntry], cid: i64, apn: &str) -> Option<&'a Ambr
     let clean_apn = apn.trim();
     if !clean_apn.is_empty()
         && clean_apn != "-"
-        && let Some(found) = cands
-            .iter()
-            .find(|r| r.apn.eq_ignore_ascii_case(clean_apn))
+        && let Some(found) = cands.iter().find(|r| r.apn.eq_ignore_ascii_case(clean_apn))
     {
         return Some(found);
     }

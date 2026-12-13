@@ -323,15 +323,35 @@ impl FreqLock {
     }
     /// Sends a saved lock again after the program starts (the module forgets it on restart),
     /// guarded like a new lock: no service within 30 s removes it and the saved copy.
-    pub fn start(self: &Arc<Self>, at: At, events: Arc<Events>) {
+    pub fn start(
+        self: &Arc<Self>,
+        at: At,
+        events: Arc<Events>,
+        arbiter: Arc<tokio::sync::Mutex<()>>,
+        cell: Arc<crate::cell_lock::CellLock>,
+    ) {
         let this = self.clone();
         tokio::spawn(async move {
             at.wait_ready().await;
-            let entries = this.state.lock().unwrap().saved.entries.clone();
+            let _arbiter = arbiter.lock().await;
+            let _guard = this.mutation.lock().await;
+            let entries = {
+                let mut state = this.state.lock().unwrap();
+                if state.generation != 0 {
+                    return;
+                }
+                if !state.saved.entries.is_empty()
+                    && cell.snapshot()["radios"][1]["persistent"] == true
+                {
+                    state.phase = "restore_failed";
+                    state.error="Saved NR cell lock conflicts with frequency lock; unlock one before restoring".into();
+                    return;
+                }
+                state.saved.entries.clone()
+            };
             if entries.is_empty() {
                 return;
             }
-            let _guard = this.mutation.lock().await;
             let result = at.run(&command(&entries)).await;
             at.invalidate().await;
             let generation = {

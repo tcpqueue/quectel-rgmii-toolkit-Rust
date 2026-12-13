@@ -460,6 +460,7 @@ struct Record {
 struct State {
     settings: Settings,
     generation: u64,
+    outage_generation: u64,
     detector: Detector,
     queue: VecDeque<Job>,
     records: VecDeque<Record>,
@@ -515,6 +516,7 @@ impl Forwarder {
             state: Mutex::new(State {
                 settings,
                 generation: 0,
+                outage_generation: 0,
                 detector: Detector::default(),
                 queue: VecDeque::new(),
                 records: VecDeque::new(),
@@ -607,6 +609,7 @@ impl Forwarder {
                 s.queue.clear();
                 s.outcomes.clear();
             } else if outage_changed {
+                s.outage_generation += 1;
                 s.queue.retain(|job| job.notification.kind == Kind::Sms);
             }
             if !s.settings.delete_after_day {
@@ -840,14 +843,20 @@ impl Forwarder {
                 let job = s.queue.remove(i).unwrap();
                 let channel = s.settings.channels[job.channel].clone();
                 s.cooldown[job.channel] = Some(now + Duration::from_secs(4));
-                (job, channel, s.generation)
+                (job, channel, s.generation, s.outage_generation)
             })
         };
-        let Some((mut job, channel, generation)) = work else {
+        let Some((mut job, channel, generation, outage_generation)) = work else {
             return;
         };
-        if self.state.lock().unwrap().generation != generation {
-            return;
+        {
+            let state = self.state.lock().unwrap();
+            if state.generation != generation
+                || (job.notification.kind != Kind::Sms
+                    && state.outage_generation != outage_generation)
+            {
+                return;
+            }
         }
         let parts = if channel.platform == "sim" {
             vec![job.notification.text.as_str()]
@@ -861,6 +870,7 @@ impl Forwarder {
                 &job.notification,
                 RETRY_WINDOW.saturating_sub(job.created.elapsed()),
                 generation,
+                outage_generation,
             )
             .await
             .map_err(|e| (e.to_string(), false))
@@ -876,7 +886,9 @@ impl Forwarder {
             .await
         };
         let mut s = self.state.lock().unwrap();
-        if s.generation != generation {
+        if s.generation != generation
+            || (job.notification.kind != Kind::Sms && s.outage_generation != outage_generation)
+        {
             return;
         }
         match result {
@@ -1090,6 +1102,7 @@ impl Forwarder {
         n: &Notification,
         remaining: Duration,
         generation: u64,
+        outage_generation: u64,
     ) -> Result<()> {
         if !self.sms_enabled() {
             bail!("SMS service disabled");
@@ -1118,7 +1131,10 @@ impl Forwarder {
                 let state = self.state.lock().unwrap();
                 let sender_on = match n.kind {
                     Kind::Sms => state.settings.enabled,
-                    Kind::Outage { .. } => state.settings.outage_enabled,
+                    Kind::Outage { .. } => {
+                        state.settings.outage_enabled
+                            && state.outage_generation == outage_generation
+                    }
                 };
                 if !state.settings.sms_enabled
                     || !sender_on

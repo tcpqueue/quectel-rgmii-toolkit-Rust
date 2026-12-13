@@ -21,10 +21,11 @@ exit /b 1
 :script_found
 
 call :log 信息 "正在等待 ADB 设备..."
-"%ADB%" wait-for-device
+powershell.exe -NoProfile -NonInteractive -Command "$p=Start-Process -FilePath $env:ADB -ArgumentList 'wait-for-device' -NoNewWindow -PassThru; if (-not $p.WaitForExit(30000)) { $p.Kill(); exit 1 }; exit $p.ExitCode"
 if not errorlevel 1 goto adb_ready
+call :log 错误 "未能在 30 秒内连接设备，已停止卸载。"
 set "ERR=1"
-goto cleanup
+goto finish
 :adb_ready
 
 call :log 信息 "正在上传 SimpleAdmin Rust 卸载脚本..."

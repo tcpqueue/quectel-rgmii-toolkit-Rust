@@ -233,3 +233,15 @@ async fn damaged_lock_file_is_replaced_by_the_next_change() {
     assert_eq!(reloaded.snapshot()["radios"][0]["error"], "");
     assert_eq!(reloaded.snapshot()["radios"][1]["persistent"], false);
 }
+
+#[test]
+fn session_down_needs_complete_consistent_evidence() {
+    let down = "+QMAP: \"WWAN\",1,0,\"IPV4\",\"0.0.0.0\"\r\nOK";
+    assert!(session_down(down));
+    assert!(!session_down("OK"));
+    assert!(!session_down(&down.replace("OK", "ERROR")));
+    assert!(!session_down(&down.replace(",0,", ",1,")));
+    assert!(!session_down(&format!(
+        "{down}\n+QMAP: \"WWAN\",1,1,\"IPV6\",\"2408::123\"\nOK"
+    )));
+}

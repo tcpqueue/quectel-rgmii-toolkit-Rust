@@ -32,6 +32,7 @@
     freq_reverted: ['5G 频点锁定 {locked} 后 30 秒无可用小区，已恢复为 {previous}', '5G frequencies {locked} found no usable cell in 30 s; restored {previous}'],
     freq_revert_failed: ['5G 频点锁定 {locked} 后无可用小区，恢复失败', '5G frequencies {locked} found no usable cell; restoring failed'],
     watchdog_reboot_limit: ['看门狗：已连续重启 {limit} 次，跳过重启', 'Watchdog: {limit} restarts in a row, restart skipped'],
+    watchdog_unconfirmed: ['看门狗：复核结果不足，已暂停恢复操作', 'Watchdog: insufficient evidence to continue recovery'],
     watchdog_gave_up: ['看门狗：已启用的步骤都未恢复联网，冷却后再试', 'Watchdog: no enabled step brought the connection back; retrying after the cooldown']
   };
   const english = () => !!(global.SimpleAdmin.Lang && global.SimpleAdmin.Lang.getCurrentLanguage() !== 'zh-CN');

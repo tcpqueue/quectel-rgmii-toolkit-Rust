@@ -597,7 +597,19 @@ function cellLocking() {
           if(!this.lockEventsBound){
             this.lockEventsBound=true;
             window.addEventListener('simpleadmin:language-changed',()=>{this.lockLanguage=SimpleAdmin.Lang.getCurrentLanguage();});
-            const sync=()=>{const active=document.querySelector('[data-page="network"]').classList.contains('active');if(active){this.refreshCellLocks().catch(()=>{});this.loadScanStatus();this.loadFreqLock();if(!this.lockTimer)this.lockTimer=setInterval(()=>this.refreshCellLocks().catch(()=>{}),5000);}else{clearInterval(this.lockTimer);this.lockTimer=null;}};
+            const sync=()=>{
+              const view=SimpleAdmin.Spa.current();
+              if(!document.hidden && view==='cells'){
+                this.refreshCellLocks().catch(()=>{});
+                this.loadScanStatus();
+                if(!this.lockTimer) this.lockTimer=setInterval(()=>this.refreshCellLocks().catch(()=>{}),5000);
+              }else{
+                clearInterval(this.lockTimer);
+                this.lockTimer=null;
+              }
+              if(!document.hidden && (view==='bands'||view==='cells')) this.loadFreqLock();
+            };
+            document.addEventListener('visibilitychange',sync);
             window.addEventListener('simpleadmin:page-changed',sync);sync();
           }
           // 初始化时，禁止用户操作（还没有准备好）

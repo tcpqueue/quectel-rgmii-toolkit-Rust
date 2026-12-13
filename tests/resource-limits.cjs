@@ -41,13 +41,23 @@ function raw(request) {
   assert.match(await raw('POST /api/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: 65537\r\n\r\n'),/413/);
   assert.match(await raw('POST /api/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nx'),/408/);
   console.log('PASS oversized body and stalled body deadlines');
+  const serverSockets=()=>{
+    const dir='/proc/'+child.pid+'/fd';
+    return fs.readdirSync(dir).filter(fd=>{try{return fs.readlinkSync(dir+'/'+fd).startsWith('socket:[')}catch{return false}}).length;
+  };
+  const baseline = process.platform==='linux'?serverSockets():0;
   let closed=0;
   for(let i=0;i<35;i++) {
     const socket=net.connect(24321,'127.0.0.1',()=>socket.write('GET /login.html HTTP/1.1\r\nHost:'));
     sockets.push(socket);socket.on('data',()=>{});socket.on('error',()=>{});socket.on('close',()=>closed++);
   }
-  await wait(1000);assert(closed>=3,'excess connections should close');
-  await wait(10500);assert.equal(closed,35,'stalled headers should time out');
+  await wait(1000);
+  assert.equal(closed,0,'excess connections wait in the listen queue');
+  if (process.platform==='linux') assert(serverSockets()<=baseline+32,'accepted socket budget exceeded');
+  await wait(10500);
+  assert(closed>=30 && closed<=32,'first batch should time out before queued connections');
+  for(let i=0;i<120 && closed<35;i++) await wait(100);
+  assert.equal(closed,35,'stalled headers should time out');
   assert.equal((await fetch(base+'/login.html')).status,200);
   console.log('PASS connection cap, stalled header expiry and subsequent recovery');
 }finally{for(const socket of sockets)socket.destroy();child.kill('SIGKILL');await new Promise(r=>child.once('exit',r));fs.rmSync(dir,{recursive:true,force:true});}})().catch(e=>{console.error(e);process.exitCode=1;});

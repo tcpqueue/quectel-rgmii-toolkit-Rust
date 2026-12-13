@@ -35,29 +35,29 @@ stop_service() {
 }
 
 stop_fallback_process() {
-    if [ -x "$SIMPLEADMIN_DIR/stop_simpleadmin.sh" ]; then
-        "$SIMPLEADMIN_DIR/stop_simpleadmin.sh" >/dev/null 2>&1 || true
+    if [ -r "$SIMPLEADMIN_DIR/runtime_processes.sh" ]; then
+        . "$SIMPLEADMIN_DIR/runtime_processes.sh"
+        stop_runtime_kind server
+        cleanup_legacy_at_bridges
+        return
     fi
-    if [ -f "$SIMPLEADMIN_DIR/simpleadmin-httpd.pid" ]; then
-        local pid=""
-        pid="$(cat "$SIMPLEADMIN_DIR/simpleadmin-httpd.pid" 2>/dev/null || true)"
-        [ -n "$pid" ] && kill "$pid" >/dev/null 2>&1 || true
-        rm -f "$SIMPLEADMIN_DIR/simpleadmin-httpd.pid"
-    fi
-    killall simpleadmin-httpd >/dev/null 2>&1 || true
-    ps 2>/dev/null | awk '
-        $0 ~ "cat /dev/ttyIN" { print $1 }
-        $0 ~ "cat /dev/smd11 > /dev/ttyIN" { print $1 }
-        $0 ~ "socat" && ($0 ~ "link=/dev/ttyIN" || $0 ~ "link=/dev/ttyOUT") { print $1 }
-    ' | while read pid; do
-        case "$pid" in
-            ""|*[!0-9]*) continue ;;
-        esac
-        kill "$pid" >/dev/null 2>&1 || true
+    # Older installations do not include the shared process helper.
+    # Never trust a stale PID or a process name alone.
+    local entry pid birth exe
+    for entry in /proc/[0-9]*; do
+        pid="${entry##*/}"
+        [ "$pid" -gt 1 ] || continue
+        birth="$(awk '{print $22}' "$entry/stat" 2>/dev/null)" || continue
+        [ -n "$birth" ] || continue
+        exe="$(readlink "$entry/exe" 2>/dev/null)" || continue
+        [ "$exe" = "$SIMPLEADMIN_DIR/simpleadmin-httpd" ] || continue
+        [ "$(awk '{print $22}' "$entry/stat" 2>/dev/null)" = "$birth" ] || continue
+        kill "$pid" 2>/dev/null || continue
         sleep 1
-        kill -9 "$pid" >/dev/null 2>&1 || true
+        [ "$(readlink "$entry/exe" 2>/dev/null)" = "$exe" ] || continue
+        [ "$(awk '{print $22}' "$entry/stat" 2>/dev/null)" = "$birth" ] || continue
+        kill -9 "$pid" 2>/dev/null || true
     done
-    rm -f /dev/ttyIN /dev/ttyOUT 2>/dev/null || true
 }
 
 remove_post_boot_autostart() {

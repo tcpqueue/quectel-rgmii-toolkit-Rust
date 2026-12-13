@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
+    io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
@@ -29,6 +30,7 @@ const MAX_UNPACKED: usize = 128 * 1024 * 1024;
 const RESULT: &str = "simpleadmin-ota-result.env";
 const LOG: &str = "simpleadmin-ota.log";
 const RUNNER: &str = "simpleadmin-ota-run.sh";
+#[cfg(unix)]
 const UNIT: &str = "simpleadmin-ota.service";
 const CHECK_EVERY: Duration = Duration::from_secs(24 * 3600);
 /// A failed check (no network yet, GitHub unreachable) is retried sooner than the daily check.
@@ -206,52 +208,6 @@ pub fn verify_manifest(bytes: &[u8], signature: &str, keys: &[[u8; 32]]) -> Resu
     Ok(manifest)
 }
 
-/// Decompresses a gzip member, refusing to grow past `limit` bytes.
-pub fn gunzip(data: &[u8], limit: usize) -> Result<Vec<u8>> {
-    ensure!(
-        data.len() > 18 && data[..3] == [0x1f, 0x8b, 8],
-        "package is not gzip"
-    );
-    let flags = data[3];
-    let mut pos = 10;
-    let skip_string = |pos: usize| -> Result<usize> {
-        let end = data
-            .get(pos..)
-            .and_then(|rest| rest.iter().position(|b| *b == 0))
-            .context("truncated gzip header")?;
-        Ok(pos + end + 1)
-    };
-    if flags & 4 != 0 {
-        let extra = data.get(pos..pos + 2).context("truncated gzip header")?;
-        pos += 2 + u16::from_le_bytes([extra[0], extra[1]]) as usize;
-    }
-    if flags & 8 != 0 {
-        pos = skip_string(pos)?;
-    }
-    if flags & 16 != 0 {
-        pos = skip_string(pos)?;
-    }
-    if flags & 2 != 0 {
-        pos += 2;
-    }
-    let body = data
-        .get(pos..data.len() - 8)
-        .context("truncated gzip data")?;
-    let out = miniz_oxide::inflate::decompress_to_vec_with_limit(body, limit)
-        .map_err(|_| anyhow::anyhow!("package cannot be decompressed"))?;
-    let size = u32::from_le_bytes(data[data.len() - 4..].try_into().unwrap());
-    ensure!(
-        size == out.len() as u32,
-        "package size mismatch after unpacking"
-    );
-    Ok(out)
-}
-pub struct Entry<'a> {
-    pub path: PathBuf,
-    pub dir: bool,
-    pub mode: u32,
-    pub data: &'a [u8],
-}
 fn octal(field: &[u8]) -> Result<u64> {
     let text = std::str::from_utf8(field)
         .context("invalid tar header")?
@@ -265,16 +221,23 @@ fn cstr(field: &[u8]) -> Result<&str> {
     let end = field.iter().position(|b| *b == 0).unwrap_or(field.len());
     std::str::from_utf8(&field[..end]).context("invalid tar name")
 }
-/// Lists a ustar archive. Only plain files and directories inside `development/` are accepted:
-/// links, devices, absolute paths and `..` are refused because the result is installed as root.
-pub fn untar(tar: &[u8]) -> Result<Vec<Entry<'_>>> {
-    let mut entries = Vec::new();
-    let mut offset = 0;
-    while offset + 512 <= tar.len() {
-        let header = &tar[offset..offset + 512];
+/// A verified package is unpacked in a private directory. The compressed
+/// bytes and the expanded tar never need to coexist in the process heap.
+fn unpack(input: impl Read, work: &Path, limit: u64) -> Result<usize> {
+    let tmp = tempfile::tempdir_in(work)?;
+    let mut reader = std::io::BufReader::new(input);
+    let mut gzip = flate2::bufread::GzDecoder::new(&mut reader);
+    let mut tar = (&mut gzip).take(limit + 1);
+    let mut count = 0;
+    loop {
+        let mut header = [0u8; 512];
+        tar.read_exact(&mut header)
+            .context("truncated tar header")?;
         if header.iter().all(|b| *b == 0) {
             break;
         }
+        count += 1;
+        ensure!(count <= 8192, "too many archive entries");
         let expected = octal(&header[148..156])?;
         let sum: u64 = header
             .iter()
@@ -302,11 +265,6 @@ pub fn untar(tar: &[u8]) -> Result<Vec<Entry<'_>>> {
             b'5' => true,
             _ => bail!("package contains an unsupported entry: {name}"),
         };
-        let start = offset + 512;
-        let data = tar
-            .get(start..start.checked_add(size).context("tar entry too large")?)
-            .context("truncated tar entry")?;
-        offset = start + size.div_ceil(512) * 512;
         ensure!(!name.starts_with('/'), "package path is absolute: {name}");
         let mut path = PathBuf::new();
         for part in name.split('/').filter(|p| !p.is_empty() && *p != ".") {
@@ -316,64 +274,105 @@ pub fn untar(tar: &[u8]) -> Result<Vec<Entry<'_>>> {
             );
             path.push(part);
         }
-        if path.as_os_str().is_empty() {
-            continue;
-        }
+        ensure!(!path.as_os_str().is_empty(), "empty package path");
         ensure!(
             path.starts_with("development") && path.components().count() <= 16,
             "package path outside development/: {name}"
         );
-        entries.push(Entry {
-            path,
-            dir,
-            mode,
-            data,
-        });
-    }
-    for required in [
-        "development/SHA256SUMS",
-        "development/install_simpleadmin_rust.sh",
-        "development/simpleadmin/simpleadmin-httpd.armv7",
-    ] {
-        ensure!(
-            entries
-                .iter()
-                .any(|e| !e.dir && e.path == Path::new(required)),
-            "package is missing {required}"
-        );
-    }
-    Ok(entries)
-}
-/// Writes the archive below `work`, replacing an older `work/development`.
-pub fn extract(entries: &[Entry<'_>], work: &Path) -> Result<()> {
-    let root = work.join("development");
-    match std::fs::remove_dir_all(&root) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-        _ => {}
-    }
-    for entry in entries {
-        let target = work.join(&entry.path);
-        if entry.dir {
+        ensure!(!dir || size == 0, "invalid directory size");
+        ensure!((size as u64) < tar.limit(), "tar entry too large");
+        let target = tmp.path().join(path);
+        if dir {
             std::fs::create_dir_all(&target)?;
             continue;
         }
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::write(&target, entry.data)?;
+        let mut file = std::fs::File::create_new(&target)?;
+        let n = std::io::copy(&mut (&mut tar).take(size as u64), &mut file)?;
+        ensure!(n == size as u64, "truncated tar entry");
+        let padding = (512 - size % 512) % 512;
+        tar.read_exact(&mut header[..padding])?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = if entry.mode & 0o111 != 0 {
-                0o755
-            } else {
-                0o644
-            };
-            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode))?;
+            let mode = if mode & 0o111 != 0 { 0o755 } else { 0o644 };
+            file.set_permissions(std::fs::Permissions::from_mode(mode))?;
         }
+        #[cfg(not(unix))]
+        let _ = mode;
+    }
+    // Drain through the gzip footer to validate CRC, including tar padding.
+    let mut block = [0u8; 8192];
+    loop {
+        let n = tar.read(&mut block)?;
+        if n == 0 {
+            break;
+        }
+        ensure!(
+            block[..n].iter().all(|v| *v == 0),
+            "unexpected data after tar end"
+        );
+    }
+    ensure!(tar.limit() > 0, "expanded package too large");
+    ensure!(
+        std::io::BufRead::fill_buf(&mut reader)?.is_empty(),
+        "trailing data after gzip"
+    );
+    for name in [
+        "development/SHA256SUMS",
+        "development/install_simpleadmin_rust.sh",
+        "development/simpleadmin/simpleadmin-httpd.armv7",
+    ] {
+        ensure!(tmp.path().join(name).is_file(), "package is missing {name}");
+    }
+    let root = work.join("development");
+    if root.exists() {
+        std::fs::remove_dir_all(&root)?;
+    }
+    std::fs::rename(tmp.path().join("development"), root)?;
+    Ok(count)
+}
+
+#[cfg(target_os = "linux")]
+fn check_space(work: &Path, needed: u64) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(work.as_os_str().as_bytes())?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: path is NUL-terminated and stat is writable for this call.
+    if unsafe { libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: statvfs initialized the entire structure on success.
+    let stat = unsafe { stat.assume_init() };
+    let free = (stat.f_bavail as u128) * (stat.f_frsize as u128);
+    ensure!(
+        free >= u128::from(needed) + (1 << 20),
+        "insufficient OTA workspace"
+    );
+    // On the module /tmp may be backed by RAM. Keep a reserve for the service.
+    if let Ok(info) = std::fs::read_to_string("/proc/meminfo")
+        && let Some(kb) = info.lines().find_map(|l| {
+            l.strip_prefix("MemAvailable:")?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
+    {
+        ensure!(
+            kb.saturating_mul(1024) >= needed + (8 << 20),
+            "insufficient memory for OTA"
+        );
     }
     Ok(())
 }
+#[cfg(not(target_os = "linux"))]
+fn check_space(_: &Path, _: u64) -> Result<()> {
+    Ok(())
+}
+
 /// Shell script that installs the unpacked tree and records the outcome for the next process.
 pub fn runner(work: &Path, version: &str) -> Result<String> {
     let work = work.to_str().context("invalid work directory")?;
@@ -424,8 +423,19 @@ fn read_result(work: &Path) -> Option<Value> {
     Some(value)
 }
 fn log_tail(work: &Path) -> String {
-    let log = std::fs::read(work.join(LOG)).unwrap_or_default();
-    let text = String::from_utf8_lossy(&log[log.len().saturating_sub(4096)..]).into_owned();
+    let Ok(mut file) = std::fs::File::open(work.join(LOG)) else {
+        return String::new();
+    };
+    let offset = file
+        .metadata()
+        .map(|m| m.len().saturating_sub(4096))
+        .unwrap_or(0);
+    let mut log = Vec::new();
+    if file.seek(SeekFrom::Start(offset)).is_err() || file.take(4096).read_to_end(&mut log).is_err()
+    {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&log);
     let lines: Vec<_> = text.lines().collect();
     lines[lines.len().saturating_sub(20)..].join("\n")
 }
@@ -567,6 +577,20 @@ impl Ota {
         }
     }
     async fn get(&self, url: &str, limit: u64, timeout: Duration) -> Result<Vec<u8>> {
+        self.download(url, limit, timeout, None).await
+    }
+    // Small manifest/signature responses stay in memory. For the package return
+    // only its digest and stream the bytes into an anonymous temporary file.
+    async fn download(
+        &self,
+        url: &str,
+        limit: u64,
+        timeout: Duration,
+        mut sink: Option<tokio::fs::File>,
+    ) -> Result<Vec<u8>> {
+        use tokio::io::AsyncWriteExt;
+        let mut received = 0u64;
+        let mut hash = Sha256::new();
         let mut response = self
             .client()?
             .get(url)
@@ -591,11 +615,22 @@ impl Ota {
             .map_err(|e| anyhow::anyhow!("download interrupted: {}", short_error(&e)))?
         {
             ensure!(
-                bytes.len() as u64 + chunk.len() as u64 <= limit,
+                received + chunk.len() as u64 <= limit,
                 "download is larger than expected"
             );
-            bytes.extend_from_slice(&chunk);
-            self.state.lock().unwrap().received = bytes.len() as u64;
+            if let Some(file) = sink.as_mut() {
+                file.write_all(&chunk).await?;
+                hash.update(&chunk);
+            } else {
+                bytes.extend_from_slice(&chunk);
+            }
+            received += chunk.len() as u64;
+            self.state.lock().unwrap().received = received;
+        }
+        if let Some(mut file) = sink {
+            file.flush().await?;
+            ensure!(received == limit, "downloaded package is incomplete");
+            return Ok(hash.finalize().to_vec());
         }
         Ok(bytes)
     }
@@ -702,15 +737,20 @@ impl Ota {
         let settings = self.settings();
         self.begin("downloading");
         let (url, _) = Self::urls(&settings, Some(&manifest));
-        let package = self
-            .get(&url, manifest.size, Duration::from_secs(900))
+        let workspace = self.work.clone();
+        let size = manifest.size;
+        let mut package = tokio::task::spawn_blocking(move || -> Result<_> {
+            std::fs::create_dir_all(&workspace)?;
+            check_space(&workspace, size)?;
+            Ok(tempfile::tempfile_in(workspace)?)
+        })
+        .await??;
+        let sink = tokio::fs::File::from_std(package.try_clone()?);
+        let hash = self
+            .download(&url, size, Duration::from_secs(900), Some(sink))
             .await?;
         ensure!(
-            package.len() as u64 == manifest.size,
-            "downloaded package is incomplete"
-        );
-        ensure!(
-            hex::encode(Sha256::digest(&package)).eq_ignore_ascii_case(&manifest.sha256),
+            hex::encode(hash).eq_ignore_ascii_case(&manifest.sha256),
             "package checksum does not match the signed manifest"
         );
         self.begin("installing");
@@ -718,11 +758,17 @@ impl Ota {
         let version = manifest.version.clone();
         let mock = self.mock;
         tokio::task::spawn_blocking(move || -> Result<()> {
-            let tar = gunzip(&package, MAX_UNPACKED)?;
-            let entries = untar(&tar)?;
-            std::fs::create_dir_all(&work)?;
+            // The hash covers the gzip footer. Its ISIZE is below 2^32 for
+            // supported packages. Still enforce that limit while decompressing.
+            package.seek(SeekFrom::End(-4))?;
+            let mut footer = [0; 4];
+            package.read_exact(&mut footer)?;
+            let size = u32::from_le_bytes(footer) as u64;
+            ensure!(size <= MAX_UNPACKED as u64, "expanded package too large");
+            check_space(&work, size)?;
+            package.rewind()?;
+            unpack(package, &work, size)?;
             let _ = std::fs::remove_file(work.join(RESULT));
-            extract(&entries, &work)?;
             let script = work.join(RUNNER);
             std::fs::write(&script, runner(&work, &version)?)?;
             if mock {

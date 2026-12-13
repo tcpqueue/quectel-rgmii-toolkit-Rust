@@ -29,7 +29,7 @@ async function freePort() {
    assert.equal(await page.locator('#webuiPortInput').inputValue(),String(new URL(base).port));
    await page.locator('#webuiPortHeading').scrollIntoViewIfNeeded();
    await page.waitForTimeout(1500);
-   if(language==='zh-CN') await page.screenshot({path:path.join(root,'docs/images/webui-settings.png')});
+   if(process.env.CAPTURE_DOCS && language==='zh-CN') await page.screenshot({path:path.join(root,'docs/images/webui-settings.png')});
    await page.setViewportSize({width:390,height:1000});
    assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),false);
    if(language==='zh-CN'){

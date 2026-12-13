@@ -20,6 +20,7 @@ struct CpuSample {
 #[derive(Default)]
 pub struct Metrics {
     cpu: Mutex<Option<CpuSample>>,
+    memory: Mutex<Option<(Instant, u64, u64)>>,
 }
 impl Metrics {
     pub fn read(&self, mock: bool) -> Value {
@@ -65,21 +66,33 @@ impl Metrics {
                 });
             }
         }
-        let raw = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
-        let mut values = HashMap::new();
-        for line in raw.lines() {
-            let mut p = line.split_whitespace();
-            if let (Some(k), Some(v)) = (p.next(), p.next()) {
-                values.insert(k, v.parse::<u64>().unwrap_or(0));
+        let mut memory = self.memory.lock().unwrap();
+        let (total, used) = match *memory {
+            Some((at, total, used))
+                if now.saturating_duration_since(at) < CPU_SAMPLE_MIN_INTERVAL =>
+            {
+                (total, used)
             }
-        }
-        let n = |k| values.get(k).copied().unwrap_or(0);
-        let total = n("MemTotal:");
-        let available = values.get("MemAvailable:").copied().unwrap_or_else(|| {
-            (n("MemFree:") + n("Buffers:") + n("Cached:") + n("SReclaimable:"))
-                .saturating_sub(n("Shmem:"))
-        });
-        let used = total.saturating_sub(available);
+            _ => {
+                let raw = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+                let mut values = HashMap::new();
+                for line in raw.lines() {
+                    let mut p = line.split_whitespace();
+                    if let (Some(k), Some(v)) = (p.next(), p.next()) {
+                        values.insert(k, v.parse::<u64>().unwrap_or(0));
+                    }
+                }
+                let n = |k| values.get(k).copied().unwrap_or(0);
+                let total = n("MemTotal:");
+                let available = values.get("MemAvailable:").copied().unwrap_or_else(|| {
+                    (n("MemFree:") + n("Buffers:") + n("Cached:") + n("SReclaimable:"))
+                        .saturating_sub(n("Shmem:"))
+                });
+                let used = total.saturating_sub(available);
+                *memory = Some((now, total, used));
+                (total, used)
+            }
+        };
         json!({"cpuUsagePercent":percent.min(100),"ramUsagePercent":(100*used+total/2).checked_div(total).unwrap_or(0),"ramUsedHuman":human_bytes(used as f64*1024.0),"ramTotalHuman":human_bytes(total as f64*1024.0)})
     }
 }

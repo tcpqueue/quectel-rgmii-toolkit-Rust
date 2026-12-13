@@ -34,6 +34,9 @@ pub fn response(
     if let Some(raw) = overrides.get(command) {
         return envelope(command, raw);
     }
+    if command == r#"AT+QMAP="WWAN""# {
+        return envelope(command, r#"+QMAP: "WWAN",1,0,"IPV4","0.0.0.0""#);
+    }
     // The NR frequency lock keeps its value, so previews can lock, read back and unlock.
     if command == crate::freq_lock::QUERY {
         let value = if freq_lock.is_empty() {
@@ -69,6 +72,10 @@ pub fn response(
     if source == crate::at::SMS_LIST
         && let Some(sms) = overrides.get("sms")
     {
+        // sms_list synthesizes a storage tag before the modem response.
+        if sms.starts_with("+SASTORE:") {
+            return sms.clone();
+        }
         return envelope(command, sms);
     }
     if let Some(dashboard) = overrides.get("dashboard").filter(|s| !s.is_empty())

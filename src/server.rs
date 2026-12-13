@@ -51,6 +51,7 @@ pub struct App {
     pub consoles: Arc<tokio::sync::Semaphore>,
     ttl_lock: tokio::sync::Mutex<()>,
     pub webui: crate::webui::ListenerState,
+    nr_lock: Arc<tokio::sync::Mutex<()>>,
     pub cell_lock: Arc<crate::cell_lock::CellLock>,
     pub ota: Arc<crate::ota::Ota>,
     pub events: Arc<crate::events::Events>,
@@ -205,6 +206,7 @@ impl App {
             consoles: Arc::new(tokio::sync::Semaphore::new(2)),
             ttl_lock: tokio::sync::Mutex::new(()),
             webui: crate::webui::ListenerState::default(),
+            nr_lock: watchdog.radio_lock.clone(),
             cell_lock,
             ota,
             events,
@@ -224,8 +226,13 @@ impl App {
         });
         self.monitor.start(self.at.clone());
         self.forwarding.start(self.at.clone(), &self.events);
-        self.cell_lock.start(self.at.clone());
-        self.freq_lock.start(self.at.clone(), self.events.clone());
+        self.cell_lock.start(self.at.clone(), self.nr_lock.clone());
+        self.freq_lock.start(
+            self.at.clone(),
+            self.events.clone(),
+            self.nr_lock.clone(),
+            self.cell_lock.clone(),
+        );
         self.ota.start();
         self.watchdog
             .start(self.at.clone(), self.monitor.clone(), self.events.clone());
@@ -582,9 +589,8 @@ async fn dashboard(app: &Arc<App>, p: &Params) -> Result<Value> {
         .fetch_stamped(crate::at::DASHBOARD, p.flag("force", false))
         .await?;
     // Page refreshes feed the history too, so rates stay live with background sampling off.
-    app.monitor.observe(&raw, stamp);
-    let mut data = parser::dashboard(&raw);
-    if parser::text(&data, "network_mode") != "未插卡" {
+    let mut data = app.monitor.observe(&raw, stamp);
+    if stamp.is_some() && parser::ok(&raw) && parser::text(&data, "network_mode") != "未插卡" {
         let force = p.flag("force", false);
         let qnw_raw = app
             .at
@@ -678,7 +684,14 @@ async fn network(app: &Arc<App>, p: &Params) -> Result<Value> {
             let params = Params(p.0.clone());
             tokio::spawn(async move { freq_lock_set(&app, &params).await }).await?
         }
-        "freq_unlock" => app.freq_lock.unlock(&app.at).await,
+        "freq_unlock" => {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let _guard = app.nr_lock.lock().await;
+                app.freq_lock.unlock(&app.at).await
+            })
+            .await?
+        }
         "events" => Ok(app.events.snapshot()),
         "events_clear" => {
             app.events.clear();
@@ -768,16 +781,16 @@ async fn network(app: &Arc<App>, p: &Params) -> Result<Value> {
                 || (action == "lock_scanned_cells" && p.get("mode") == "NR5G Only");
             // Bad parameters fail before anything is sent to the module.
             actions::network(p)?;
-            if nr_lock && freq_lock_active(app).await? {
-                bail!(
-                    "remove the NR5G frequency lock first; it cannot be combined with an NR cell lock"
-                )
-            }
-            // Finish the lock and its persistence even if the client disconnects mid-request.
-            let lock = app.cell_lock.clone();
-            let at = app.at.clone();
+            // Cross-check and persist under the same guard, even if the request is cancelled.
+            let app = app.clone();
             let params = Params(p.0.clone());
-            tokio::spawn(async move { lock.apply(&at, &params).await }).await?
+            tokio::spawn(async move {
+                let _guard=app.nr_lock.lock().await;
+                if nr_lock && freq_lock_active(&app).await? {
+                    bail!("remove the NR5G frequency lock first; it cannot be combined with an NR cell lock")
+                }
+                app.cell_lock.apply(&app.at,&params).await
+            }).await?
         }
         _ => run_action(app, &actions::network(p)?).await,
     }
@@ -831,8 +844,9 @@ async fn sms_data(app: &Arc<App>, p: &Params) -> Result<Value> {
     match action {
         "" | "list" | "list_meta" => {
             let mut data = sms::list(&app.at.page("sms", p.flag("force", false)).await?);
-            if action == "list_meta" {
-                for value in data["messages"].as_array_mut().unwrap() {
+            for value in data["messages"].as_array_mut().unwrap() {
+                value["fingerprint"] = json!(hex::encode(crate::forwarding::identity(value)));
+                if action == "list_meta" {
                     let message = value.as_object_mut().unwrap();
                     message.remove("text");
                     message.remove("textLines");
@@ -842,7 +856,7 @@ async fn sms_data(app: &Arc<App>, p: &Params) -> Result<Value> {
         }
         "delete_all" => {
             let _guard = app.forwarding.sms_mutation.lock().await;
-            let raw = app.at.page("sms", true).await?;
+            let raw = app.at.run(crate::at::SMS_LIST).await?;
             if !parser::ok(&raw) {
                 bail!("SMS read failed")
             }
@@ -866,6 +880,41 @@ async fn sms_data(app: &Arc<App>, p: &Params) -> Result<Value> {
                 .map(|v| v.parse::<u16>())
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             let storage = sms::Storage::parse(p.get("storage"))?;
+            let fingerprints = p.list("fingerprints", ',');
+            if fingerprints.is_empty() || fingerprints.len() > indices.len() {
+                bail!("refresh the SMS selection")
+            }
+            // Bypass even a stale-on-timeout cache hit. The SIM may reuse an index.
+            let raw = app.at.run(crate::at::SMS_LIST).await?;
+            if !parser::ok(&raw) {
+                bail!("SMS read failed")
+            }
+            let list = sms::list(&raw);
+            let mut pending: std::collections::HashSet<_> =
+                fingerprints.iter().map(|s| s.to_string()).collect();
+            let mut verified = Vec::new();
+            for entry in list["messages"].as_array().unwrap() {
+                if sms::Storage::of(entry) == storage
+                    && pending.remove(&hex::encode(crate::forwarding::identity(entry)))
+                {
+                    for index in entry["indices"].as_array().unwrap() {
+                        verified.push(u16::try_from(
+                            index
+                                .as_u64()
+                                .ok_or_else(|| anyhow::anyhow!("invalid index"))?,
+                        )?);
+                    }
+                }
+            }
+            let mut indices = indices;
+            indices.sort_unstable();
+            verified.sort_unstable();
+            if !pending.is_empty()
+                || verified != indices
+                || indices.windows(2).any(|w| w[0] == w[1])
+            {
+                bail!("SMS selection changed; refresh the inbox")
+            }
             let raw = app.at.delete_sms(storage, &indices, false).await?;
             Ok(json!({"ok":parser::ok(&raw),"response":raw}))
         }
@@ -1036,6 +1085,7 @@ async fn freq_status(app: &Arc<App>) -> Result<Value> {
 }
 async fn freq_lock_set(app: &Arc<App>, p: &Params) -> Result<Value> {
     let entries = crate::freq_lock::parse(p.get("entries"))?;
+    let _guard = app.nr_lock.lock().await;
     let persistent = match p.get("persistence") {
         "" | "temporary" => false,
         "persistent" => true,
@@ -1399,8 +1449,14 @@ async fn ws_loop(app: Arc<App>, mut socket: WebSocket, token: String, peer: Opti
                         Ok(permit) => {
                             let (app, token, replies) = (app.clone(), token.clone(), replies.clone());
                             tokio::spawn(async move {
-                                let reply = ws_reply(&app, request, &token, peer).await;
-                                drop(permit);
+                                let _permit = permit;
+                                // Cancel pure polling when the socket closes. Mutations must finish.
+                                let read_only = matches!(request.path.as_str(),
+                                    "/api/dashboard_data" | "/api/telemetry" | "/api/forwarding" | "/api/ota" | "/api/module_model");
+                                let reply = tokio::select! {
+                                    _ = replies.closed(), if read_only => return,
+                                    reply = ws_reply(&app, request, &token, peer) => reply,
+                                };
                                 let _ = replies.send(reply).await;
                             });
                             continue;
