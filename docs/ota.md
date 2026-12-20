@@ -20,7 +20,7 @@
 - 只会安装比当前版本更高的版本，旧的签名清单不能用来降级。
 - 安装包只能包含 `development/` 下的普通文件和目录，链接、设备文件、绝对路径或 `..` 都会被拒绝。
 - 下载使用临时文件，分块计算 SHA-256。校验通过后流式解包到独立暂存目录。压缩包上限 64 MiB，展开数据上限 128 MiB，最多 8192 项。检查 gzip CRC、归档路径和必需文件后才替换安装目录。Linux 下载及解包前检查临时目录空间，并在内核提供 MemAvailable 时检查剩余内存。若 /tmp 位于内存文件系统，压缩文件和展开目录仍会占用系统内存。
-- 校验通过后解压到 `/tmp/development`，由按需启动的 `simpleadmin-ota.service` 运行原有安装脚本。安装脚本会停止并重启网页服务，所以安装不能在网页服务进程内进行。结果和日志写入 `/tmp/simpleadmin-ota-result.env` 与 `/tmp/simpleadmin-ota.log`，失败时会在页面上显示。安装脚本失败且网页服务已被停止时，会尝试重新启动网页服务，以便查看错误并重试。
+- 校验通过后解压到 `/tmp/simpleadmin-ota/development`，由按需启动的 `simpleadmin-ota.service` 运行原有安装脚本。安装脚本会停止并重启网页服务，所以安装不能在网页服务进程内进行。结果和日志写入 `/tmp/simpleadmin-ota/simpleadmin-ota-result.env` 与 `/tmp/simpleadmin-ota/simpleadmin-ota.log`，失败时会在页面上显示。安装脚本失败且网页服务已被停止时，会尝试重新启动网页服务，以便查看错误并重试。
 
 ## 发布
 

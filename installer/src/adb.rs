@@ -105,8 +105,8 @@ impl Adb {
             .with_context(|| format!("无法运行 {}", self.path.display()))?;
         const LIMIT: usize = 1 << 20;
         let deadline = Instant::now() + timeout;
-        let (sender, receiver) = mpsc::sync_channel::<String>(32);
-        for stream in [
+        let (sender, receiver) = mpsc::sync_channel::<(usize, String)>(32);
+        for (index, stream) in [
             child
                 .stdout
                 .take()
@@ -118,6 +118,7 @@ impl Adb {
         ]
         .into_iter()
         .flatten()
+        .enumerate()
         {
             let sender = sender.clone();
             std::thread::spawn(move || {
@@ -127,7 +128,7 @@ impl Adb {
                 {
                     let text = String::from_utf8_lossy(&buffer);
                     if sender
-                        .send(text.trim_end_matches(['\r', '\n']).to_owned())
+                        .send((index, text.trim_end_matches(['\r', '\n']).to_owned()))
                         .is_err()
                     {
                         break;
@@ -146,7 +147,8 @@ impl Adb {
             }
         }
         let mut lines = Vec::new();
-        let mut collected = 0;
+        let mut collected = [0usize; 2];
+        let mut exited = None;
         // Drain both pipes with the same deadline, including after the child exits.
         // A disconnected channel returns immediately; sleep explicitly in that case.
         let code = loop {
@@ -158,19 +160,29 @@ impl Adb {
             }
             let wait = remaining.min(Duration::from_millis(50));
             match receiver.recv_timeout(wait) {
-                Ok(mut text) => {
-                    line(&text);
-                    if collected < LIMIT && lines.len() < 16384 {
-                        let mut end = text.len().min(LIMIT - collected);
+                Ok((index, mut text)) => {
+                    if collected[index] < LIMIT && lines.len() < 16384 {
+                        let mut end = text.len().min(LIMIT - collected[index]);
                         while !text.is_char_boundary(end) {
                             end -= 1;
                         }
                         text.truncate(end);
-                        collected += text.len() + 1;
-                        lines.push(text);
+                        collected[index] += text.len() + 1;
+                        line(&text);
+                        if index == 0 {
+                            lines.push(text);
+                        }
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // A background adb server can keep an inherited pipe open.
+                    if let Some(status) = child.try_wait()? {
+                        let since = exited.get_or_insert_with(Instant::now);
+                        if since.elapsed() >= Duration::from_millis(250) {
+                            break status.code().unwrap_or(-1);
+                        }
+                    }
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     if let Some(status) = child.try_wait()? {
                         break status.code().unwrap_or(-1);

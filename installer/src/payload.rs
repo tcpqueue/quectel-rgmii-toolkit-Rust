@@ -84,8 +84,14 @@ pub fn extract(base: &Path) -> Result<PathBuf> {
     // An older copy may be in use by a running adb server; replace it only when possible.
     if target.exists() && fs::remove_dir_all(&target).is_err() {
         for entry in &entries {
-            let _ = fs::copy(staging.join(entry.name), target.join(entry.name));
+            let dst = target.join(entry.name);
+            if fs::read(&dst).is_ok_and(|data| Sha256::digest(&data).as_slice() == entry.digest) {
+                continue;
+            }
+            fs::create_dir_all(dst.parent().unwrap())?;
+            fs::copy(staging.join(entry.name), dst)?;
         }
+        fs::write(target.join(COMPLETE), ID)?;
         let _ = fs::remove_dir_all(&staging);
         if up_to_date(&target, &entries) {
             return Ok(target);
@@ -96,7 +102,11 @@ pub fn extract(base: &Path) -> Result<PathBuf> {
     // Remove runtimes left by earlier releases; ones still used by adb are skipped.
     if let Ok(dir) = fs::read_dir(base) {
         for old in dir.flatten() {
-            if old.file_name() != ID {
+            if old.file_name() != ID
+                && old.file_name().to_str().is_some_and(|s| {
+                    s.len() == ID.len() && s.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+            {
                 let _ = fs::remove_dir_all(old.path());
             }
         }

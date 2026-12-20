@@ -115,7 +115,7 @@ body { display: grid; place-items: center; padding: 24px 16px calc(24px + env(sa
       var cached = normalizeModel(localStorage.getItem('simpleadmin.moduleModelName'));
       if (cached) applyBrandModel(cached);
     } catch (e) {}
-    fetch('/api/module_model?force=1', { cache: 'no-store', credentials: 'same-origin' })
+    fetch('/api/module_model', { cache: 'no-store', credentials: 'same-origin' })
       .then(function (response) {
         if (!response.ok) throw new Error('model status ' + response.status);
         return response.json();
@@ -142,8 +142,11 @@ body { display: grid; place-items: center; padding: 24px 16px calc(24px + env(sa
   function nextURL() {
     const params = new URLSearchParams(window.location.search || '');
     const value = params.get('next') || '/';
-    // Same-site paths only: browsers treat "/\\host" like "//host".
-    return /^\/(?![\/\\])/.test(value) ? value : '/';
+    if (!/^\/(?![\/\\])/.test(value) || /[\u0000-\u001f\u007f]/.test(value)) return '/';
+    try {
+      const target = new URL(value, location.origin);
+      return target.origin === location.origin ? target.href : '/';
+    } catch (_) { return '/'; }
   }
   form.addEventListener('submit', function (event) {
     event.preventDefault();

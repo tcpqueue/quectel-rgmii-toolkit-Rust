@@ -7,5 +7,5 @@ Description=SimpleAdmin online update
 Type=oneshot
 StandardOutput=null
 StandardError=null
-ExecStart=/bin/bash /tmp/simpleadmin-ota-run.sh
+ExecStart=/bin/bash /tmp/simpleadmin-ota/simpleadmin-ota-run.sh
 TimeoutStartSec=1200

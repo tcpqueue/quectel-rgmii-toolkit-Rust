@@ -155,7 +155,7 @@ impl App {
             bail!("index.html missing from static directory")
         }
         let store = Arc::new(Store::new(config.mock));
-        let auth = Auth::new(config.auth_file.clone(), &store)?;
+        let auth = Auth::new(config.auth_file.clone(), &store, config.mock)?;
         let at = At::start(config.mock, config.devices())?;
         let events = Arc::new(crate::events::Events::default());
         let monitor = Monitor::new(
@@ -181,12 +181,13 @@ impl App {
             config.auth_file.with_file_name("freq-lock.json"),
             store.clone(),
             config.mock,
+            watchdog.radio_lock.clone(),
         );
-        // The install script expects its tree in /tmp/development; previews unpack beside the auth file.
+        // Validate the private directory at OTA access time. A stale directory must not stop monitoring.
         let ota_work = if config.mock {
             config.auth_file.with_file_name("ota-work")
         } else {
-            std::path::PathBuf::from("/tmp")
+            std::path::PathBuf::from(crate::ota::WORKSPACE)
         };
         let ota = crate::ota::Ota::new(
             config.auth_file.with_file_name("ota-settings.json"),
@@ -227,12 +228,8 @@ impl App {
         self.monitor.start(self.at.clone());
         self.forwarding.start(self.at.clone(), &self.events);
         self.cell_lock.start(self.at.clone(), self.nr_lock.clone());
-        self.freq_lock.start(
-            self.at.clone(),
-            self.events.clone(),
-            self.nr_lock.clone(),
-            self.cell_lock.clone(),
-        );
+        self.freq_lock
+            .start(self.at.clone(), self.events.clone(), self.cell_lock.clone());
         self.ota.start();
         self.watchdog
             .start(self.at.clone(), self.monitor.clone(), self.events.clone());
@@ -293,10 +290,17 @@ async fn gate(State(app): State<Arc<App>>, request: Request, next: Next) -> Resp
     {
         return error(403, "origin forbidden");
     }
+    let vendor = matches!(path, "/js/monitor-vendor.js" | "/js/vue.global.prod.js")
+        && request.uri().query().is_some_and(|q| q.starts_with("v="));
     let mut response = next.run(request).await;
+    let cache = if vendor && response.status().is_success() {
+        "private, max-age=3600"
+    } else {
+        "no-store"
+    };
     response
         .headers_mut()
-        .insert("cache-control", "no-store".parse().unwrap());
+        .insert("cache-control", cache.parse().unwrap());
     response
         .headers_mut()
         .insert("x-content-type-options", "nosniff".parse().unwrap());
@@ -579,8 +583,8 @@ async fn telemetry_schedule(app: &Arc<App>, body: &str) -> Result<Value> {
     app.monitor.set_schedule(schedule).await?;
     Ok(app.monitor.snapshot())
 }
-async fn module_model(app: &Arc<App>, p: &Params) -> Result<Value> {
-    let raw = app.at.page("model", p.flag("force", false)).await?;
+async fn module_model(app: &Arc<App>, _p: &Params) -> Result<Value> {
+    let raw = app.at.page("model", false).await?;
     Ok(json!({"model":parser::model(&raw),"pending":raw.contains(crate::at_policy::PENDING)}))
 }
 async fn dashboard(app: &Arc<App>, p: &Params) -> Result<Value> {
@@ -1068,13 +1072,7 @@ async fn nr_cell_lock_active(app: &Arc<App>) -> Result<bool> {
 /// NR bands a frequency lock may use: the carrier configuration's within the current NSA/SA
 /// band selection.
 async fn freq_allowed_bands(app: &Arc<App>) -> Result<Vec<u32>> {
-    let policy = app
-        .at
-        .run("AT+QNWPREFCFG=\"policy_band\"")
-        .await
-        .unwrap_or_default();
-    let selected = app.at.run(crate::at::commands("bands")[0]).await?;
-    crate::freq_lock::allowed_bands(&policy, &selected)
+    crate::freq_lock::current_bands(&app.at).await
 }
 async fn freq_status(app: &Arc<App>) -> Result<Value> {
     let module = parser::nr_freq_lock(&app.at.run(crate::freq_lock::QUERY).await?);
@@ -1451,8 +1449,10 @@ async fn ws_loop(app: Arc<App>, mut socket: WebSocket, token: String, peer: Opti
                             tokio::spawn(async move {
                                 let _permit = permit;
                                 // Cancel pure polling when the socket closes. Mutations must finish.
-                                let read_only = matches!(request.path.as_str(),
-                                    "/api/dashboard_data" | "/api/telemetry" | "/api/forwarding" | "/api/ota" | "/api/module_model");
+                                let path = request.path.split('?').next().unwrap_or("");
+                                let read_only = (request.method.eq_ignore_ascii_case("get")
+                                    && matches!(path, "/api/telemetry" | "/api/forwarding" | "/api/ota"))
+                                    || matches!(path, "/api/dashboard_data" | "/api/module_model");
                                 let reply = tokio::select! {
                                     _ = replies.closed(), if read_only => return,
                                     reply = ws_reply(&app, request, &token, peer) => reply,

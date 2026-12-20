@@ -85,16 +85,11 @@ impl Run<'_> {
     /// Runs adb with output shown in the log (unless quiet) and saved to the report.
     fn adb(&mut self, args: &[&str], timeout: Duration, quiet: bool) -> Result<Output> {
         let adb = self.adb.clone();
-        let mut lines = Vec::new();
-        let output = adb.run(args, None, timeout, &mut |line| {
+        adb.run(args, None, timeout, &mut |line| {
             if !quiet {
-                lines.push(line.to_owned())
+                self.log(line);
             }
-        });
-        for line in lines {
-            self.log(&line)
-        }
-        output
+        })
     }
     fn require(&mut self, args: &[&str], timeout: Duration) -> Result<Output> {
         let output = self.adb(args, timeout, false)?;
@@ -146,7 +141,7 @@ impl Run<'_> {
                     "exec-in",
                     "sh",
                     "-c",
-                    &format!("umask 077; cat > {CREDENTIALS}"),
+                    &format!("umask 077; set -C; cat > {CREDENTIALS}"),
                 ],
                 Some(json.as_bytes()),
                 Duration::from_secs(15),
@@ -280,6 +275,10 @@ impl Run<'_> {
         self.require(
             &["push", &source, "/tmp/development"],
             Duration::from_secs(300),
+        )?;
+        self.require(
+            &["shell", "test ! -L /tmp/development && test $(stat -c %u /tmp/development) = 0 && chmod 700 /tmp/development"],
+            Duration::from_secs(15),
         )?;
         if let Some(json) = credentials {
             self.write_credentials(json)?;
@@ -438,6 +437,13 @@ pub fn run(
             let message = error.to_string();
             run.log(&format!("错误：{message}"));
             outcome.error = Some(message);
+            if staged {
+                let _ = run.shell(
+                    "rm -f /tmp/development/install-credentials.json",
+                    Duration::from_secs(10),
+                    true,
+                );
+            }
             if device_checked
                 && matches!(operation, Operation::Install { .. })
                 && let Err(e) = run.diagnose()

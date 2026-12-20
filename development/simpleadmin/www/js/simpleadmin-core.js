@@ -20,9 +20,37 @@
       return `${scheme}://${location.host}${wsPath}`;
     }
 
-    function rejectAll(error) {
-      pending.forEach((item) => { clearTimeout(item.timer); item.reject(error); });
-      pending.clear();
+    // Leave room for the next page and server-side cleanup. Never replay a write.
+    const waiting = [];
+    let active = 0;
+    function release() {
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
+    }
+    function limited(task, timeout) {
+      if (active < 6) {
+        active++;
+        return task().finally(release);
+      }
+      if (waiting.length >= 24) return Promise.reject(new Error('Request queue full'));
+      return new Promise((resolve, reject) => {
+        const run = () => { clearTimeout(timer); resolve(task().finally(release)); };
+        const timer = setTimeout(() => {
+          const pos = waiting.indexOf(run);
+          if (pos >= 0) { waiting.splice(pos, 1); reject(timeoutError()); }
+        }, Math.min(5000, timeout));
+        waiting.push(run);
+      });
+    }
+
+    function rejectAll(socket, error) {
+      pending.forEach((item, id) => {
+        if (item.socket !== socket) return;
+        pending.delete(id);
+        clearTimeout(item.timer);
+        item.reject(error);
+      });
     }
 
     function makeResponse(message) {
@@ -64,20 +92,26 @@
         ws = socket;
 
         socket.onopen = () => {
+          if (ws !== socket) { socket.close(); reject(new Error('Connection superseded')); return; }
           connectPromise = null;
           resolve(socket);
         };
         socket.onerror = () => {
           const error = new Error('WebSocket connection failed');
-          connectPromise = null;
           reject(error);
-          rejectAll(error);
+          rejectAll(socket, error);
+          if (ws !== socket) return;
+          ws = connectPromise = null;
           checkSession();
         };
         socket.onclose = () => {
-          if (ws === socket) ws = null;
-          connectPromise = null;
-          rejectAll(new Error('WebSocket connection closed'));
+          const error = new Error('WebSocket connection closed');
+          reject(error);
+          rejectAll(socket, error);
+          if (ws === socket) {
+            ws = connectPromise = null;
+            checkSession();
+          }
         };
         socket.onmessage = (event) => {
           let message;
@@ -88,10 +122,11 @@
             return;
           }
           const item = pending.get(message.id);
-          if (!item) return;
+          if (!item || item.socket !== socket) return;
           pending.delete(message.id);
           clearTimeout(item.timer);
-          if (message.error && !message.status) {
+          if (message.status === 401) global.location.replace('/login.html');
+          if (message.error && (!message.status || !message.body)) {
             item.reject(new Error(message.error));
             return;
           }
@@ -145,13 +180,14 @@
         headers['Content-Type'] = 'application/x-www-form-urlencoded; charset=UTF-8';
       }
 
-      return connect().then((socket) => new Promise((resolve, reject) => {
+      return connect().then((socket) => limited(() => new Promise((resolve, reject) => {
+        if (ws !== socket || socket.readyState !== WebSocket.OPEN) { reject(new Error('WebSocket connection closed')); return; }
         const id = String(nextId++);
         // A reply that never arrives must not leave the caller (and its spinner) waiting forever.
         const timer = setTimeout(() => {
           if (pending.delete(id)) reject(timeoutError());
         }, timeout);
-        pending.set(id, { resolve, reject, timer });
+        pending.set(id, { socket, resolve, reject, timer });
         try {
           socket.send(JSON.stringify({ id, method, path, headers, body }));
         } catch (error) {
@@ -159,7 +195,17 @@
           pending.delete(id);
           reject(error);
         }
-      }));
+      }), timeout));
+    }
+
+    async function checkedJSON(response) {
+      const data = await response.json();
+      if (!response.ok || data == null) {
+        const error = new Error(data?.error || data?.response || 'HTTP ' + response.status);
+        error.status = response.status;
+        throw error;
+      }
+      return data;
     }
 
     function postForm(path, params = {}, timeout) {
@@ -179,7 +225,7 @@
         return request(url, options).then((response) => response.text());
       },
       json(url, options) {
-        return request(url, options).then((response) => response.json());
+        return request(url, options).then(checkedJSON);
       },
       url(path, params) {
         const query = params ? new URLSearchParams(params).toString() : '';
@@ -187,7 +233,7 @@
       },
       postForm,
       postJSON(path, params = {}, timeout) {
-        return postForm(path, params, timeout).then((response) => response.json());
+        return postForm(path, params, timeout).then(checkedJSON);
       },
       getDashboardData(params = {}) {
         return this.postJSON('/api/dashboard_data', Object.assign({ action: 'get' }, params));

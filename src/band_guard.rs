@@ -58,6 +58,24 @@ pub fn registered(raw: &str) -> bool {
         .and_then(|p| p.get(1).cloned())
         .is_some_and(|state| state == "NOCONN" || state == "CONNECT")
 }
+// Some idle SA firmwares omit QCAINFO entirely. Require a concrete serving
+// radio, channel and band; a registration label alone is insufficient.
+fn idle_carrier(raw: &str) -> Option<(bool, u32, u32)> {
+    raw.lines()
+        .filter_map(|l| l.trim().strip_prefix("+QENG:"))
+        .map(parser::fields)
+        .find_map(|p| {
+            if p.first()? != "servingcell" || p.get(1)? != "NOCONN" {
+                return None;
+            }
+            let (nr, i) = match p.get(2)?.as_str() {
+                "NR5G-SA" => (true, 9),
+                "LTE" => (false, 8),
+                _ => return None,
+            };
+            Some((nr, p.get(i)?.parse().ok()?, p.get(i + 1)?.parse().ok()?))
+        })
+}
 /// The frequency-lock check: registered with a primary carrier, and any NR carrier on one of
 /// the `locked` NR-ARFCNs. Under NSA a lock the cells do not match only drops the 5G leg, so
 /// LTE alone still counts as connected.
@@ -77,6 +95,9 @@ pub fn nr_frequency_ok(raw: &str, locked: &[u32]) -> bool {
             nr.push(freq);
         }
     }
+    if !primary && let Some((true, freq, _)) = idle_carrier(raw) {
+        return locked.contains(&freq);
+    }
     registered(raw) && primary && (nr.is_empty() || nr.iter().any(|f| locked.contains(f)))
 }
 /// The guard's check: registered, and serving on the locked bands.
@@ -92,7 +113,10 @@ pub fn locked_and_registered(raw: &str, mode: &str, locked: &str) -> bool {
 pub fn serving_on(raw: &str, mode: &str, locked: &str) -> bool {
     let carriers = carriers(raw);
     let Some(&(_, primary_nr, _)) = carriers.iter().find(|c| c.0) else {
-        return false;
+        return idle_carrier(raw).is_some_and(|(nr, _, band)| {
+            matches!((mode, nr), ("nr5g_band", true) | ("lte_band", false))
+                && locked.split(':').any(|b| b.parse() == Ok(band))
+        });
     };
     let locked: Vec<u32> = locked.split(':').filter_map(|b| b.parse().ok()).collect();
     let relevant: Vec<u32> = carriers
@@ -270,4 +294,13 @@ mod tests {
             "still on the old B3 cell"
         );
     }
+}
+
+#[test]
+fn idle_serving_cell_must_match_the_requested_lock() {
+    let raw = "+QENG: \"servingcell\",\"NOCONN\",\"NR5G-SA\",\"TDD\",460,00,22382F001,108,58D006,504990,41,12,-85,-10,18\r\nOK\r\n";
+    assert!(locked_and_registered(raw, "nr5g_band", "41"));
+    assert!(nr_frequency_ok(raw, &[504990]));
+    assert!(!nr_frequency_ok(raw, &[513000]));
+    assert!(!locked_and_registered(raw, "nr5g_band", "78"));
 }

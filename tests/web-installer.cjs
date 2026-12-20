@@ -69,7 +69,9 @@ async function freePort() {
   const installer = spawn(path.join(root, 'target/debug/SimpleAdmin-Setup'), [
     '--payload-dir', payload, '--data-dir', path.join(scratch, 'data'), '--port', String(port), '--no-browser'
   ], {env: {...process.env, SIMPLEADMIN_NO_OPEN: opened, SIMPLEADMIN_TEST_PORTS: tty}, stdio: ['ignore', 'pipe', 'inherit']});
-  const launch = await new Promise(resolve => readline.createInterface({input: installer.stdout}).once('line', line => resolve(line.match(/http:\S+/)[0])));
+  const line = await new Promise(resolve => readline.createInterface({input: installer.stdout}).once('line', resolve));
+  assert(!line.includes('?k='));
+  const launch = fs.readFileSync(path.join(scratch,'data','installer.url'),'utf8');
   const exited = new Promise(resolve => installer.once('exit', resolve));
 
   const browser = await chromium.launch({headless: true});

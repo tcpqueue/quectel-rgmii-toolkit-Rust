@@ -183,7 +183,25 @@ struct State {
     generation: u64,
     error: String,
 }
+pub async fn current_bands(at: &At) -> Result<Vec<u32>> {
+    let policy = at
+        .run("AT+QNWPREFCFG=\"policy_band\"")
+        .await
+        .unwrap_or_default();
+    let selected = at.run(crate::at::commands("bands")[0]).await?;
+    allowed_bands(&policy, &selected)
+}
+fn valid_saved(entries: &[(u32, u32)]) -> bool {
+    entries.len() <= MAX_ENTRIES
+        && entries.iter().enumerate().all(|(i, &(freq, scs))| {
+            !entries[..i].iter().any(|p| p.0 == freq)
+                && parser::nr_bands(freq)
+                    .into_iter()
+                    .any(|b| actions::nr_scs_valid(b, scs))
+        })
+}
 pub struct FreqLock {
+    arbiter: Arc<tokio::sync::Mutex<()>>,
     state: Mutex<State>,
     mutation: tokio::sync::Mutex<()>,
     path: PathBuf,
@@ -191,11 +209,16 @@ pub struct FreqLock {
     timing: (Duration, Duration),
 }
 impl FreqLock {
-    pub fn new(path: PathBuf, store: Arc<Store>, mock: bool) -> Arc<Self> {
+    pub fn new(
+        path: PathBuf,
+        store: Arc<Store>,
+        mock: bool,
+        arbiter: Arc<tokio::sync::Mutex<()>>,
+    ) -> Arc<Self> {
         let loaded = std::fs::read(&path).ok().map(|b| {
             serde_json::from_slice::<Saved>(&b)
                 .ok()
-                .filter(|s| s.entries.len() <= MAX_ENTRIES)
+                .filter(|s| valid_saved(&s.entries))
         });
         let (saved, stored) = match loaded {
             None => (Saved::default(), true),
@@ -203,6 +226,7 @@ impl FreqLock {
             Some(None) => (Saved::default(), false),
         };
         Arc::new(Self {
+            arbiter,
             state: Mutex::new(State {
                 saved,
                 stored,
@@ -327,13 +351,12 @@ impl FreqLock {
         self: &Arc<Self>,
         at: At,
         events: Arc<Events>,
-        arbiter: Arc<tokio::sync::Mutex<()>>,
         cell: Arc<crate::cell_lock::CellLock>,
     ) {
         let this = self.clone();
         tokio::spawn(async move {
             at.wait_ready().await;
-            let _arbiter = arbiter.lock().await;
+            let _arbiter = this.arbiter.lock().await;
             let _guard = this.mutation.lock().await;
             let entries = {
                 let mut state = this.state.lock().unwrap();
@@ -350,6 +373,15 @@ impl FreqLock {
                 state.saved.entries.clone()
             };
             if entries.is_empty() {
+                return;
+            }
+            if let Err(err) = current_bands(&at)
+                .await
+                .and_then(|allowed| check(&entries, &allowed))
+            {
+                let mut state = this.state.lock().unwrap();
+                state.phase = "restore_failed";
+                state.error = err.to_string();
                 return;
             }
             let result = at.run(&command(&entries)).await;
@@ -425,6 +457,7 @@ impl FreqLock {
             };
             let mut back = previous.clone();
             let mut restored = {
+                let _arbiter = this.arbiter.lock().await;
                 let _guard = this.mutation.lock().await;
                 if this.state.lock().unwrap().generation != generation {
                     return;
@@ -442,6 +475,7 @@ impl FreqLock {
                 && this.confirm(&at, &back, generation).await == Some(false)
             {
                 // The previous lock finds no cell either (e.g. a wrong SCS): drop the lock.
+                let _arbiter = this.arbiter.lock().await;
                 let _guard = this.mutation.lock().await;
                 if this.state.lock().unwrap().generation != generation {
                     return;
@@ -449,6 +483,7 @@ impl FreqLock {
                 back.clear();
                 restored = unlock(&at).await.is_ok();
             }
+            let _arbiter = this.arbiter.lock().await;
             let _guard = this.mutation.lock().await;
             // A lock or unlock made meanwhile saved its own state; keep it.
             if this.state.lock().unwrap().generation != generation {
@@ -459,6 +494,7 @@ impl FreqLock {
             if back.is_empty() {
                 saved_before = Saved::default();
             }
+            let persistent = !back.is_empty() && back == saved_before.entries;
             let saved = this.persist(saved_before).await.is_ok();
             {
                 let mut s = this.state.lock().unwrap();
@@ -470,6 +506,8 @@ impl FreqLock {
                     };
                     s.phase = if back.is_empty() {
                         "unlocked"
+                    } else if saved && persistent {
+                        "persistent"
                     } else {
                         "temporary"
                     };
@@ -590,7 +628,12 @@ mod tests {
         );
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("freq-lock.json");
-        let lock = FreqLock::new(path.clone(), Arc::new(Store::new(true)), true);
+        let lock = FreqLock::new(
+            path.clone(),
+            Arc::new(Store::new(true)),
+            true,
+            Default::default(),
+        );
         let events = Arc::new(Events::default());
         lock.lock(
             &at,
@@ -637,4 +680,11 @@ mod tests {
             "the cell on NR-ARFCN 504990 uses 30 kHz, not 15 kHz"
         );
     }
+}
+
+#[test]
+fn persisted_entries_must_be_valid() {
+    assert!(!valid_saved(&[(4000000, 99)]));
+    assert!(!valid_saved(&[(504990, 99)]));
+    assert!(valid_saved(&[(504990, 30)]));
 }

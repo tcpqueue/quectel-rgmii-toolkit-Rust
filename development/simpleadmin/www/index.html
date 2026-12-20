@@ -36,7 +36,7 @@
 <link href="css/app.css?v=4.3" rel="stylesheet"/>
 <link href="favicon.ico" rel="icon"/>
 <script src="js/band_map.js?v=2.94"></script>
-<script src="js/vue.global.prod.js"></script>
+<script src="js/vue.global.prod.js?v=3"></script>
 <script src="js/locales.js?v=3.5"></script>
 <script src="js/simpleadmin-core.js?v=3.4"></script>
 <script src="js/vue-app.js?v=2.94"></script>
@@ -143,7 +143,7 @@
 <div class="art-antenna-row"><dt>RSRP 天线 <small>dBm</small></dt><dd class="art-antenna-values"><span v-for="(value, index) in [prxqrsrp, drxqrsrp, rx2qrsrp, rx3qrsrp]" :key="index"><small>{{ ['PRX','DRX','RX2','RX3'][index] }}</small>{{ value === '-' ? '--' : value }}</span></dd></div>
 </dl></section>
 </div>
-<footer class="art-network-footer"><div class="art-update-label"><span></span>更新时间 <b v-text="lastUpdate"></b></div><div class="art-refresh-control"><label for="overviewRefresh">刷新间隔</label><input id="overviewRefresh" :placeholder="refreshRate" class="form-control" max="60" min="2" type="number" v-model="newRefreshRate" aria-label="刷新间隔（秒）"/><span>秒</span><button @click="updateRefreshRate()" class="art-icon-button" type="button" title="保存刷新间隔" aria-label="保存刷新间隔"><i data-lucide="check" aria-hidden="true"></i></button></div></footer>
+<footer class="art-network-footer"><div class="art-update-label"><span :style="dashboardFailed ? {backgroundColor:'var(--sa-danger, #c34b45)'} : {}"></span>更新时间 <b v-text="lastUpdate"></b></div><div class="art-refresh-control"><label for="overviewRefresh">刷新间隔</label><input id="overviewRefresh" :placeholder="refreshRate" class="form-control" max="60" min="2" type="number" v-model="newRefreshRate" aria-label="刷新间隔（秒）"/><span>秒</span><button @click="updateRefreshRate()" class="art-icon-button" type="button" title="保存刷新间隔" aria-label="保存刷新间隔"><i data-lucide="check" aria-hidden="true"></i></button></div></footer>
 </section>
 </div>
 <div id="monitorApp" class="art-monitor" v-cloak>
@@ -257,7 +257,7 @@
 </div>
 </div>
 <div class="ui-card sa-band-footer">
-<div class="ui-row"><div class="ui-row-text"><span>活动频段</span><small v-text="bands"></small></div><button @click="resetBandLocking" class="btn btn-warning btn-sm" type="button">恢复全部</button></div>
+<div class="ui-row"><div class="ui-row-text"><span>活动频段</span><small v-text="bands"></small></div><button @click="resetBandLocking" :disabled="savingNetwork" class="btn btn-warning btn-sm" type="button">恢复全部</button></div>
 <label class="ui-row is-toggle"><span class="ui-row-text"><span>锁定保护</span><small>锁定后 30 秒内找不到小区，自动恢复为锁定前的频段</small></span><input id="bandGuardSwitch" class="form-check-input ui-switch" type="checkbox" role="switch" :checked="bandGuard" @change="setBandGuard($event.target.checked)"/></label>
 <p v-if="bandGuardMessage" id="bandGuardMessage" class="ui-note sa-forward-message" :class="{'text-danger': bandGuardFailed}" role="status" v-text="bandGuardMessage"></p>
 </div>
@@ -307,7 +307,7 @@
 <option value="2">禁用NR5G-NSA</option>
 <option value="1">禁用NR5G-SA</option>
 </select></div></div>
-<div class="ui-actions is-end"><button @click="saveChanges()" class="btn btn-primary" type="button">保存更改</button></div>
+<div class="ui-actions is-end"><button @click="saveChanges()" :disabled="!networkReady || savingNetwork" class="btn btn-primary" type="button">保存更改</button></div>
 </div>
 <p class="ui-foot">只提交修改过的项目，保存后模块会重新注册网络。</p>
 </section>
@@ -768,6 +768,7 @@
 <p v-if="smsSettingsMessage" role="status" class="ui-foot sa-forward-message" v-text="smsSettingsMessage"></p>
 <p v-if="smsSettingsLoaded && !smsEnabled" class="ui-foot sa-forward-message">短信功能已关闭</p>
 </section>
+<div role="status" class="alert sa-sms-notice" id="notification" style="display: none;"></div>
 <nav class="sa-sms-tabs" role="tablist" aria-label="短信"><button type="button" role="tab" :aria-selected="smsView==='inbox'" :class="{active:smsView==='inbox'}" @click="selectSmsView('inbox')">收件箱</button><button type="button" role="tab" :aria-selected="smsView==='compose'" :class="{active:smsView==='compose'}" @click="selectSmsView('compose')">发送短信</button></nav>
 
 <section class="ui-group sa-sms-inbox" v-if="smsSettingsLoaded && smsEnabled" v-show="smsView==='inbox'" aria-labelledby="smsInboxTitle">
@@ -775,7 +776,7 @@
 <div class="ui-card">
 <div class="ui-empty" v-show="isLoading">读取短信...</div>
 <div class="ui-empty" v-if="messages.length === 0 &amp;&amp; !isLoading">无短信</div>
-<ul class="sa-sms-list" v-show="!isLoading &amp;&amp; messages.length &gt; 0">
+<ul class="sa-sms-list" data-no-i18n v-show="!isLoading &amp;&amp; messages.length &gt; 0">
 <li v-for="(message, index) in messages" :key="index" @click="openMessageDetail(index)" @keydown.enter.prevent="openMessageDetail(index)" @keydown.space.prevent="openMessageDetail(index)" class="sa-sms-summary-row" role="button" tabindex="0">
 <input :aria-label="'选择短信 ' + (index + 1)" :value="index" @click.stop @keydown.stop class="form-check-input sa-sms-select-checkbox" type="checkbox" v-model="selectedMessages"/>
 <div class="sa-sms-summary-line">
@@ -788,7 +789,7 @@
 <div class="ui-actions" v-show="messages.length &gt; 0">
 <label class="form-check sa-sms-select-all"><input @change="toggleAll($event)" class="form-check-input" id="selectAllCheckbox" type="checkbox"/><span>全选</span></label>
 <span class="ui-status"></span>
-<button @click="deleteSelectedSMS()" class="btn btn-danger" type="button" :disabled="selectedMessages.length === 0">删除</button>
+<button @click="deleteSelectedSMS()" class="btn btn-danger" type="button" :disabled="deleting || selectedMessages.length === 0">删除</button>
 </div>
 </div>
 </section>
@@ -798,7 +799,7 @@
 <div class="ui-card">
 <div class="ui-row is-stack"><label for="phoneNumber">收件人号码</label><div class="ui-row-control"><input class="form-control" id="phoneNumber" placeholder="输入收件人号码" type="tel" autocomplete="off" v-model="phoneNumber"/></div></div>
 <div class="ui-row is-block"><label class="visually-hidden" for="messageToSend">短信内容</label><textarea class="form-control sa-sms-textarea" id="messageToSend" placeholder="输入短信内容" rows="5" v-model="messageToSend"></textarea></div>
-<div class="ui-actions"><div class="alert sa-sms-notice" id="notification" style="display: none;"></div><span class="ui-status"></span><button @click="sendSMS()" class="btn btn-primary" type="button">发送短信</button></div>
+<div class="ui-actions"><span class="ui-status"></span><button @click="sendSMS()" :disabled="sending" class="btn btn-primary" type="button">发送短信</button></div>
 </div>
 </section>
 <teleport to="body">
@@ -809,10 +810,10 @@
 <button aria-label="关闭" @click="closeMessageDetail()" class="btn-close" type="button"></button>
 </div>
 <div class="sa-sms-detail-meta">
-<span>发件人: <strong v-text="senders[activeMessageIndex]"></strong></span>
+<span>发件人: <strong v-text="senders[activeMessageIndex]" data-no-i18n></strong></span>
 <span v-text="dates[activeMessageIndex]"></span>
 </div>
-<div class="sa-sms-detail-body">
+<div class="sa-sms-detail-body" data-no-i18n>
 <p class="sa-sms-message-text" v-if="messages[activeMessageIndex]">
 <template :key="lineIndex" v-for="(line, lineIndex) in messages[activeMessageIndex].lines">
 <span v-text="line"></span><br v-if="lineIndex &lt; messages[activeMessageIndex].lines.length - 1"/>

@@ -78,17 +78,20 @@ impl Pinger {
         // Register to wait for a reply.
         let reply_waiter = self.reply_map.new_waiter(self.host, self.ident, seq)?;
 
-        // Send actual packet
+        // Register cleanup before the first cancellation point.
+        self.last_sequence = Some(seq);
         if let Err(e) = self.send_ping(seq, payload).await {
             self.reply_map.remove(self.host, self.ident, seq);
+            self.last_sequence = None;
             return Err(e);
         }
 
         let send_time = Instant::now();
-        self.last_sequence = Some(seq);
 
         // Wait for reply or timeout.
-        match timeout(self.timeout, reply_waiter).await {
+        let result = timeout(self.timeout, reply_waiter).await;
+        self.last_sequence = None;
+        match result {
             Ok(Ok(reply)) => Ok((
                 reply.packet,
                 reply.timestamp.saturating_duration_since(send_time),

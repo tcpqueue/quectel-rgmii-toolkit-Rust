@@ -45,7 +45,7 @@ else
 fi
 section 'Recent startup / installation error (RAM only)'
 for file in /tmp/simpleadmin-startup.log /tmp/simpleadmin-fallback-start.out /tmp/simpleadmin-install-result.env; do
-    if [ -f "$file" ]; then
+    if [ -f "$file" ] && [ ! -L "$file" ] && [ "$(stat -c %u "$file")" = 0 ]; then
         echo "$file"
         tail -c 8192 "$file"
     fi

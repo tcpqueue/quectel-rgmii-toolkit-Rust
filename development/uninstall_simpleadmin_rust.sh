@@ -2,6 +2,8 @@
 
 set -u
 
+PACKAGE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/simpleadmin"
+
 SYSTEMD_DIRS="/etc/systemd/system /lib/systemd/system"
 SIMPLEADMIN_DIR="/usrdata/simpleadmin"
 ROOT_BIN="/usrdata/root/bin"
@@ -35,8 +37,8 @@ stop_service() {
 }
 
 stop_fallback_process() {
-    if [ -r "$SIMPLEADMIN_DIR/runtime_processes.sh" ]; then
-        . "$SIMPLEADMIN_DIR/runtime_processes.sh"
+    if [ -r "$PACKAGE/runtime_processes.sh" ]; then
+        . "$PACKAGE/runtime_processes.sh"
         stop_runtime_kind server
         cleanup_legacy_at_bridges
         return
@@ -78,15 +80,24 @@ remove_unit() {
 }
 
 clear_go_ttl_rules() {
-    if [ -x "$SIMPLEADMIN_DIR/simpleadmin-httpd" ]; then
-        SIMPLEADMIN_MANAGE_ROOTFS=0 "$SIMPLEADMIN_DIR/simpleadmin-httpd" ttl off >/dev/null 2>&1 || warn "清理 Rust 原生 TTL 规则失败"
+    if [ -f "$PACKAGE/simpleadmin-httpd.armv7" ]; then
+        chmod +x "$PACKAGE/simpleadmin-httpd.armv7" || return 1
+        SIMPLEADMIN_MANAGE_ROOTFS=0 "$PACKAGE/simpleadmin-httpd.armv7" ttl off >/dev/null 2>&1 || warn "清理 Rust 原生 TTL 规则失败"
     fi
 }
 
 remove_simpleadmin_files() {
     log "正在卸载 SimpleAdmin Rust 服务和当前版本文件"
-    clear_go_ttl_rules
+    [ ! -L "$SIMPLEADMIN_DIR" ] || { warn "安装路径异常"; return 1; }
+    stop_service simpleadmin-httpd.service
     stop_fallback_process
+    clear_go_ttl_rules
+    if [ -f "$PACKAGE/web_port.sh" ] && [ ! -L "$SIMPLEADMIN_DIR/http_port" ]; then
+        . "$PACKAGE/web_port.sh"
+        port="$(simpleadmin_read_http_port "$SIMPLEADMIN_DIR/http_port")" && simpleadmin_firewall remove "$port" || warn "请检查 Web 端口规则"
+    fi
+    rm -f "$SIMPLEADMIN_DIR/forwarding.json" "$SIMPLEADMIN_DIR/watchdog.json" "$SIMPLEADMIN_DIR/watchdog-state.json" \
+        "$SIMPLEADMIN_DIR/freq-lock.json" "$SIMPLEADMIN_DIR/http_port" "$SIMPLEADMIN_DIR/web_port.sh" "$SIMPLEADMIN_DIR/sms-delete-receipts.json"
     remove_post_boot_autostart
 
     remove_unit simpleadmin-httpd.service
@@ -129,10 +140,12 @@ reload_systemd() {
 main() {
     log "开始卸载 SimpleAdmin Rust 二进制版本"
     remount_rw
-    remove_simpleadmin_files
+    remove_simpleadmin_files || exit 1
     reload_systemd
     remount_ro
     log "卸载完成"
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

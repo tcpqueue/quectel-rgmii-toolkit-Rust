@@ -2,11 +2,11 @@
 
 ## 环境
 
-使用 Linux 或 WSL 的 Linux 原生目录。需要 Git、Rustup、ARM GNU 交叉编译器、MinGW-w64、Zip。不需要 Go 工具链。
+使用 Linux 或 WSL 的 Linux 原生目录。需要 Git、Rustup、ARM GNU 交叉编译器、MinGW-w64、Zip 和 file。不需要 Go 工具链。
 
 ```sh
 sudo apt-get update
-sudo apt-get install gcc-arm-linux-gnueabihf gcc-mingw-w64-x86-64-posix zip
+sudo apt-get install gcc-arm-linux-gnueabihf gcc-mingw-w64-x86-64-posix zip file
 git clone https://github.com/tcpqueue/quectel-rgmii-toolkit-Rust.git
 cd quectel-rgmii-toolkit-Rust
 rustup toolchain install 1.98.1 --profile minimal --component rustfmt,clippy
@@ -123,7 +123,7 @@ bash scripts/build.sh
 bash scripts/package.sh
 ```
 
-`package.sh` 校验仓库中的二进制与安装文件清单后，生成 `packages/quectel-rgmii-toolkit-Rust-<版本>-offline.zip`（仅含 EXE）、单独的 `packages/SimpleAdmin-Setup.exe` 及其 SHA-256。它还会调用 `scripts/ota-package.sh`，生成在线更新用的 `simpleadmin-ota-<版本>.tar.gz`、`simpleadmin-ota.json` 和 `simpleadmin-ota.json.sig`。签名需要私钥 `~/.config/simpleadmin/ota-ed25519.pem`（或用 `SIMPLEADMIN_OTA_KEY` 指定），且 `development/` 必须已经提交。以上文件都作为 GitHub Release 附件发布，`packages/` 不提交到 Git。在线更新的设计见 [ota.md](ota.md)。
+`build.sh` 把本次设备助手与两份文件清单的摘要保存到 `target/setup-inputs.sha256`。运行打包脚本前，请在同一工作目录构建并提交匹配的源码和制品。`package.sh` 校验两种架构、版本、安装器和安装文件清单后，生成 `packages/quectel-rgmii-toolkit-Rust-<版本>-offline.zip`（仅含 EXE）、单独的 `packages/SimpleAdmin-Setup.exe` 及其 SHA-256。它还会调用 `scripts/ota-package.sh`，生成在线更新用的 `simpleadmin-ota-<版本>.tar.gz`、`simpleadmin-ota.json` 和 `simpleadmin-ota.json.sig`。签名需要私钥 `~/.config/simpleadmin/ota-ed25519.pem`（或用 `SIMPLEADMIN_OTA_KEY` 指定），且 `development/` 必须已经提交。以上文件都作为 GitHub Release 附件发布，`packages/` 不提交到 Git。在线更新的设计见 [ota.md](ota.md)。
 
 修改前端或安装运行辅助文件后，先更新安装文件校验清单（构建脚本会自动执行）：
 

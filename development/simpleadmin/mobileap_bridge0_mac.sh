@@ -2,7 +2,7 @@
 set -eu
 
 SIMPLEADMIN_DIR="${SIMPLEADMIN_DIR:-/usrdata/simpleadmin}"
-MOBILEAP_RESULT_FILE="${MOBILEAP_RESULT_FILE:-/tmp/simpleadmin-mobileap-result.env}"
+MOBILEAP_RESULT_FILE="${MOBILEAP_RESULT_FILE:-/dev/null}"
 MOBILEAP_CFG_PRIMARY="/usrdata/etc/data/mobileap_cfg.xml"
 MOBILEAP_CFG_FALLBACK="/etc/data/mobileap_cfg.xml"
 BRIDGE0_ADDRESS_FILE="/sys/class/net/bridge0/address"
@@ -75,6 +75,7 @@ if ! cat "$tmp" > "$staged" || ! cmp -s "$tmp" "$staged"; then
     echo '[警告] MAC 配置写入校验失败，原配置未替换'
     exit 1
 fi
+sync
 mv -f "$staged" "$cfg"
 sync
 {

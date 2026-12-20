@@ -776,6 +776,11 @@
 
     let applying = false;
     let observer = null;
+    const dirtyRoots = new Set();
+    const observeOptions = {
+      childList: true, subtree: true, characterData: true, attributes: true,
+      attributeFilter: ['aria-label', 'placeholder', 'title']
+    };
     let applyTimer = null;
     let autoLoadStarted = false;
 
@@ -828,42 +833,62 @@
       });
     }
 
-    function apply(rootNode) {
-      if (typeof document === 'undefined') return currentLanguage;
+    function translateRoots(roots) {
       applying = true;
+      if (observer) observer.disconnect();
       try {
-        document.documentElement.setAttribute('lang', currentLanguage);
-        document.documentElement.setAttribute('dir', 'ltr');
-        translateTextNodes(rootNode || document);
-        translateAttributes(rootNode || document);
+        for (const root of roots) {
+          if (root !== document && !root.isConnected) continue;
+          translateTextNodes(root);
+          translateAttributes(root);
+        }
       } finally {
         applying = false;
+        if (observer && document.body) observer.observe(document.body, observeOptions);
       }
+    }
+
+    function apply(rootNode) {
+      if (typeof document === 'undefined') return currentLanguage;
+      document.documentElement.lang = currentLanguage;
+      document.documentElement.dir = 'ltr';
+      if (!rootNode || rootNode === document) dirtyRoots.clear();
+      translateRoots([rootNode || document]);
       return currentLanguage;
     }
 
     function scheduleApply(rootNode) {
-      if (typeof document === 'undefined') return;
-      if (applyTimer) clearTimeout(applyTimer);
+      if (typeof document === 'undefined' || dirtyRoots.has(document)) return;
+      if (rootNode === document) dirtyRoots.clear();
+      dirtyRoots.add(rootNode);
+      if (applyTimer != null) return;
       applyTimer = setTimeout(() => {
         applyTimer = null;
-        apply(rootNode || document);
+        const roots = [...dirtyRoots].filter(root => {
+          for (let p = root.parentElement; p; p = p.parentElement) if (dirtyRoots.has(p)) return false;
+          return true;
+        });
+        dirtyRoots.clear();
+        if (roots.length) translateRoots(roots);
       }, 0);
     }
 
     function startObserver() {
-      if (typeof document === 'undefined' || typeof MutationObserver === 'undefined' || !document.body) return;
-      if (observer) observer.disconnect();
-      observer = new MutationObserver(() => {
-        if (!applying) scheduleApply(document);
+      if (typeof MutationObserver === 'undefined' || !document.body || observer) return;
+      observer = new MutationObserver(records => {
+        if (applying) return;
+        for (const change of records) {
+          const node = change.target.nodeType === 1 ? change.target : change.target.parentElement;
+          if (!node || node.closest('[data-no-i18n]')) continue;
+          if (change.type === 'childList') {
+            for (const child of change.addedNodes) {
+              const root = child.nodeType === 1 ? child : node;
+              if (!root.closest('[data-no-i18n]')) scheduleApply(root);
+            }
+          } else scheduleApply(node);
+        }
       });
-      observer.observe(document.body, {
-        childList: true,
-        subtree: true,
-        characterData: true,
-        attributes: true,
-        attributeFilter: ['aria-label', 'placeholder', 'title']
-      });
+      observer.observe(document.body, observeOptions);
     }
 
     function setCurrentLanguage(language) {

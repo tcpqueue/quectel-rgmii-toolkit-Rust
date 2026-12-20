@@ -7,7 +7,13 @@ export SIMPLEADMIN_MANAGE_ROOTFS=1
 # Never redirect this output to NAND on firmware without a tmpfs /tmp.
 if [ "$(stat -f -c %T /tmp 2>/dev/null)" = tmpfs ]; then
     umask 077
-    exec > /tmp/simpleadmin-startup.log 2>&1
+    log=/tmp/simpleadmin-startup.log
+    if tmp="$(mktemp /tmp/simpleadmin-startup.XXXXXX)"; then
+        exec > "$tmp" 2>&1
+        mv -f "$tmp" "$log" || rm -f "$tmp"
+    else
+        exec > /dev/null 2>&1
+    fi
 else
     exec > /dev/null 2>&1
 fi

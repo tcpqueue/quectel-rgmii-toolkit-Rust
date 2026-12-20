@@ -194,15 +194,48 @@ async fn native_session(app: Arc<App>, socket: &mut WebSocket, token: &str) -> R
     let master = tokio::io::unix::AsyncFd::new(master)?;
     let mut buf = [0u8; 4096];
     let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_message = tokio::time::Instant::now();
+    let mut input = Vec::new();
+    let mut offset = 0;
+    let mut last_write = last_message;
     loop {
         tokio::select! {
-            _=child.wait()=>break,
-            _=heartbeat.tick()=>{if !app.auth.valid(token,false){break}socket.send(Message::Ping(Vec::new().into())).await?;},
-            ready=master.readable()=>{let mut ready=ready?;match ready.try_io(|inner|inner.get_ref().read(&mut buf)){Ok(Ok(0))=>break,Ok(Ok(n))=>send(socket,&buf[..n]).await?,Ok(Err(_))=>break,Err(_)=>{}}},
-            message=socket.recv()=>{
-                let bytes=match message {Some(Ok(Message::Text(v)))=>v.as_bytes().to_vec(),Some(Ok(Message::Binary(v)))=>v.to_vec(),Some(Ok(Message::Close(_)))|None|Some(Err(_))=>break,_=>continue};
-                if !app.auth.valid(token,true){break}let mut offset=0;
-                while offset<bytes.len(){let mut ready=master.writable().await?;match ready.try_io(|inner|inner.get_ref().write(&bytes[offset..])){Ok(Ok(0))=>anyhow::bail!("PTY closed"),Ok(Ok(n))=>offset+=n,Ok(Err(e))=>return Err(e.into()),Err(_)=>{}}}
+            _ = child.wait() => break,
+            _ = heartbeat.tick() => {
+                if !app.auth.valid(token,false) || last_message.elapsed() > Duration::from_secs(90){ break; }
+                tokio::time::timeout(Duration::from_secs(10),socket.send(Message::Ping(Vec::new().into()))).await??;
+            },
+            ready = master.readable() => {
+                let mut ready=ready?;
+                match ready.try_io(|inner|inner.get_ref().read(&mut buf)){
+                    Ok(Ok(0)) | Ok(Err(_)) => break,
+                    Ok(Ok(n)) => send(socket,&buf[..n]).await?,
+                    Err(_) => {}
+                }
+            },
+            // Drain PTY output concurrently with a large paste. Only one frame is buffered.
+            ready = master.writable(), if offset<input.len() => {
+                let mut ready=ready?;
+                match ready.try_io(|inner|inner.get_ref().write(&input[offset..])){
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => {offset+=n;last_write=tokio::time::Instant::now();}
+                    Ok(Err(e)) => return Err(e.into()),
+                    Err(_) => {}
+                }
+            },
+            _ = tokio::time::sleep_until(last_write+Duration::from_secs(15)), if offset<input.len() => break,
+            message = socket.recv(), if offset==input.len() => {
+                last_message=tokio::time::Instant::now();
+                input=match message {
+                    Some(Ok(Message::Text(v))) => v.as_bytes().to_vec(),
+                    Some(Ok(Message::Binary(v))) => v.to_vec(),
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    _ => continue,
+                };
+                if !app.auth.valid(token,true){ break; }
+                offset=0;
+                last_write=last_message;
             }
         }
     }

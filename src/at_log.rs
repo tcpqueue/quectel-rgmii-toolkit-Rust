@@ -262,13 +262,12 @@ impl AtLog {
 /// Replaces the file atomically; it can hold SMS contents, so only the owner may read it.
 fn write(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
-    let temp = path.with_extension("tmp");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(&temp)?.write_all(text.as_bytes())?;
-    std::fs::rename(&temp, path)
+    let mut tmp = tempfile::NamedTempFile::new_in(
+        path.parent().unwrap_or_else(|| std::path::Path::new(".")),
+    )?;
+    tmp.write_all(text.as_bytes())?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
 }
 
 #[cfg(test)]

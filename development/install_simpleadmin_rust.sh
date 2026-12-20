@@ -2,7 +2,7 @@
 
 set -Eeuo pipefail
 
-PKG_DIR="/tmp/development"
+PKG_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 SIMPLEADMIN_SRC="$PKG_DIR/simpleadmin"
 
 SIMPLEADMIN_DIR="/usrdata/simpleadmin"
@@ -26,7 +26,7 @@ POST_BOOT_END="# END SIMPLEADMIN RUST AUTOSTART"
 ROOT_BIN="/usrdata/root/bin"
 MOBILEAP_HELPER_SRC="$SIMPLEADMIN_SRC/mobileap_bridge0_mac.sh"
 MOBILEAP_HELPER_SCRIPT="$SIMPLEADMIN_DIR/mobileap_bridge0_mac.sh"
-MOBILEAP_RESULT_FILE="/tmp/simpleadmin-mobileap-result.env"
+MOBILEAP_RESULT_FILE="/dev/null"
 MOBILEAP_CFG_TOUCHED="0"
 HTTP_PORT=80
 
@@ -38,24 +38,25 @@ warn() {
     echo "[警告] $*"
 }
 
-write_install_failure_result() {
-    local msg="$1"
+write_install_result() {
+    local status="$1" msg="$2" tmp
+    tmp="$(mktemp "$INSTALL_RESULT_FILE.XXXXXX")" || return 1
     {
-        echo "INSTALL_STATUS=FAIL"
+        echo "INSTALL_STATUS=$status"
         echo "REBOOT_REQUIRED=0"
-        echo "INSTALL_ERROR=$msg"
-    } > "$INSTALL_RESULT_FILE" 2>/dev/null || true
+        if [ -n "$msg" ]; then echo "INSTALL_ERROR=$msg"; fi
+    } > "$tmp" && [ ! -d "$INSTALL_RESULT_FILE" ] && mv -f "$tmp" "$INSTALL_RESULT_FILE" || {
+        rm -f "$tmp"
+        return 1
+    }
+}
+
+write_install_failure_result() {
+    write_install_result FAIL "$1" || true
 }
 
 write_install_success_result() {
-    if [ -f "$INSTALL_RESULT_FILE" ]; then
-        grep -q '^INSTALL_STATUS=' "$INSTALL_RESULT_FILE" 2>/dev/null || echo "INSTALL_STATUS=OK" >> "$INSTALL_RESULT_FILE"
-    else
-        {
-            echo "INSTALL_STATUS=OK"
-            echo "REBOOT_REQUIRED=0"
-        } > "$INSTALL_RESULT_FILE" 2>/dev/null || true
-    fi
+    write_install_result OK ""
 }
 
 fail() {
@@ -68,6 +69,7 @@ trap 'fail "安装命令失败（第 $LINENO 行），请查看诊断报告"' ER
 
 preflight() {
     [ "$(id -u)" = "0" ] || fail "ADB shell 不是 root，无法安装"
+    [ ! -L "$PKG_DIR/install-credentials.json" ] || fail "安装凭据路径异常"
     require_file "$PKG_DIR/SHA256SUMS"
     require_file "$SIMPLEADMIN_SRC/www/index.html"
     require_file "$SIMPLEADMIN_SRC/www/login.html"
@@ -77,6 +79,8 @@ preflight() {
     if [ -f "$PKG_DIR/install-credentials.json" ]; then
         SIMPLEADMIN_MANAGE_ROOTFS=0 "$SIMPLEADMIN_SRC/simpleadmin-httpd.armv7" install-credentials --check < "$PKG_DIR/install-credentials.json" || fail "账号密码配置无效；原服务未停止"
     fi
+    [ ! -L "$SIMPLEADMIN_DIR" ] && [ ! -L "$SIMPLEADMIN_DIR/simpleadmin.auth" ] && [ ! -L "$SIMPLEADMIN_DIR/http_port" ] || fail "安装路径异常"
+    require_web_credentials
     local needed available
     needed="$(du -sk "$SIMPLEADMIN_SRC" | awk '{print $1}')"
     available="$(df -Pk /usrdata | awk 'END {print $4}')"
@@ -104,6 +108,7 @@ install_http_port() {
     if [ -f "$file" ] && [ "$(cat "$file")" = "$HTTP_PORT" ]; then
         return 0
     fi
+    rm -f "$file.new"
     printf '%s\n' "$HTTP_PORT" > "$file.new"
     chmod 644 "$file.new"
     mv -f "$file.new" "$file"
@@ -123,8 +128,93 @@ wait_for_web() {
     return 1
 }
 
+ROOT_RW=0
+PREVIOUS=""
+RESTORE=0
+PREVIOUS_PORT=""
+PREVIOUS_SYSTEMD=0
+# Copy small runtime files, but do not duplicate the old binary or site on flash.
+backup_runtime() {
+    [ -f "$SIMPLEADMIN_DIR/simpleadmin-httpd" ] || return 0
+    PREVIOUS="$(mktemp -d "$SIMPLEADMIN_DIR/.previous.XXXXXX")"
+    if systemctl is-enabled "$SYSTEMD_UNIT" >/dev/null 2>&1; then PREVIOUS_SYSTEMD=1; fi
+    local name
+    for name in check_web.sh run_simpleadmin.sh web_port.sh prepare_simpleadmin_ports.sh runtime_processes.sh start_simpleadmin.sh stop_simpleadmin.sh mobileap_bridge0_mac.sh systemd http_port; do
+        if [ -e "$SIMPLEADMIN_DIR/$name" ]; then cp -a "$SIMPLEADMIN_DIR/$name" "$PREVIOUS/"; fi
+    done
+    if [ -f "$POST_BOOT_FILE" ]; then cp -p "$POST_BOOT_FILE" "$PREVIOUS/post_boot"; fi
+    PREVIOUS_PORT="$(simpleadmin_read_http_port "$SIMPLEADMIN_DIR/http_port" 2>/dev/null || true)"
+    ln "$SIMPLEADMIN_DIR/simpleadmin-httpd" "$PREVIOUS/simpleadmin-httpd"
+    chmod 755 "$PREVIOUS/simpleadmin-httpd"
+    sync
+    RESTORE=1
+}
+
+restore_runtime() {
+    local name had_fallback=0
+    if [ -x "$PREVIOUS/start_simpleadmin.sh" ]; then had_fallback=1; fi
+    warn "启动验证未通过，正在恢复上一版"
+    stop_existing_simpleadmin_runtime
+    if [ -n "$PREVIOUS_PORT" ] && [ "$PREVIOUS_PORT" != "$HTTP_PORT" ]; then
+        simpleadmin_firewall remove "$HTTP_PORT" || warn "新端口规则清理失败"
+    fi
+    for name in check_web.sh run_simpleadmin.sh web_port.sh prepare_simpleadmin_ports.sh runtime_processes.sh start_simpleadmin.sh stop_simpleadmin.sh mobileap_bridge0_mac.sh systemd; do
+        if [ ! -e "$PREVIOUS/$name" ]; then rm -rf "$SIMPLEADMIN_DIR/$name" || return 1; fi
+    done
+    for name in "$PREVIOUS"/*; do
+        case "$name" in
+            */post_boot) cp -p "$name" "$POST_BOOT_FILE" || return 1 ;;
+            */systemd|*/www)
+                rm -rf "$SIMPLEADMIN_DIR/${name##*/}" || return 1
+                mv "$name" "$SIMPLEADMIN_DIR/" || return 1 ;;
+            *) if [ ! "$name" -ef "$SIMPLEADMIN_DIR/${name##*/}" ]; then
+                    mv -f "$name" "$SIMPLEADMIN_DIR/" || return 1
+                fi ;;
+        esac
+    done
+    if [ "$PREVIOUS_PORT" = 80 ]; then printf '80\n' > "$SIMPLEADMIN_DIR/http_port"; fi
+    sync
+    if [ -n "$SYSTEMD_DIR" ] && [ -f "$SIMPLEADMIN_DIR/systemd/$SYSTEMD_UNIT" ]; then
+        atomic_copy "$SIMPLEADMIN_DIR/systemd/$SYSTEMD_UNIT" "$SYSTEMD_DIR/$SYSTEMD_UNIT" 644 || return 1
+        if [ -f "$SIMPLEADMIN_DIR/systemd/$OTA_UNIT" ]; then
+            atomic_copy "$SIMPLEADMIN_DIR/systemd/$OTA_UNIT" "$SYSTEMD_DIR/$OTA_UNIT" 644 || return 1
+        fi
+        systemctl daemon-reload || return 1
+    fi
+    if [ "$PREVIOUS_SYSTEMD" = 1 ]; then
+        systemctl enable "$SYSTEMD_UNIT" && systemctl restart "$SYSTEMD_UNIT" || return 1
+    elif [ "$had_fallback" = 1 ]; then
+        "$FALLBACK_START_SCRIPT" || return 1
+    else
+        return 0
+    fi
+    wait_for_web
+}
+
+finish_install() {
+    local rc="$1"
+    trap - ERR EXIT INT TERM
+    set +e
+    rm -f "$PKG_DIR/install-credentials.json"
+    if [ "$RESTORE" = 1 ]; then
+        if restore_runtime; then rm -rf "$PREVIOUS"; else warn "恢复未完成，保留备份 $PREVIOUS"; fi
+    fi
+    if [ "$ROOT_RW" = 1 ]; then
+        sync
+        mount -o remount,ro / || warn "根目录恢复只读失败"
+    fi
+    exit "$rc"
+}
+
+atomic_copy() {
+    local src="$1" dst="$2" mode="$3" staging
+    staging="$(mktemp "$dst.XXXXXX")" || return 1
+    cp "$src" "$staging" && chmod "$mode" "$staging" && mv -f "$staging" "$dst" || { rm -f "$staging"; return 1; }
+}
+
 remount_rw() {
-    trap 'sync; mount -o remount,ro / || echo "[错误] 根目录恢复只读失败" >&2' EXIT
+    trap 'finish_install "$?"' EXIT
+    ROOT_RW=1
     trap 'exit 1' INT TERM
     mount -o remount,rw / || fail "根目录切换为读写失败"
 }
@@ -132,6 +222,7 @@ remount_rw() {
 remount_ro() {
     sync
     mount -o remount,ro / || fail "根目录恢复只读失败"
+    ROOT_RW=0
     trap - EXIT INT TERM
 }
 
@@ -155,10 +246,14 @@ is_valid_auth_file() {
     return 1
 }
 
-write_default_auth_file() {
-    umask 077
-    printf 'admin:admin\n' > "$SIMPLEADMIN_DIR/simpleadmin.auth"
-    chmod 600 "$SIMPLEADMIN_DIR/simpleadmin.auth"
+# Never install a built-in password. Existing credentials are preserved.
+require_web_credentials() {
+    if ! is_valid_auth_file "$SIMPLEADMIN_DIR/simpleadmin.auth"; then
+        if [ ! -f "$PKG_DIR/install-credentials.json" ] ||
+           ! "$SIMPLEADMIN_SRC/simpleadmin-httpd.armv7" install-credentials --check --require-web < "$PKG_DIR/install-credentials.json"; then
+            fail "首次安装或认证文件缺失，请在安装器中勾选设置 Web 账号和密码"
+        fi
+    fi
 }
 
 is_writable_dir() {
@@ -268,7 +363,7 @@ stop_existing_simpleadmin_runtime() {
     cleanup_legacy_at_bridges
     rm -f "$FALLBACK_PID_FILE"
     log "旧应用进程清理完成"
-    remove_systemd_unit_files
+    # Keep a valid but disabled unit available for recovery.
     systemctl daemon-reload >/dev/null 2>&1 || true
     systemctl reset-failed >/dev/null 2>&1 || true
 }
@@ -295,14 +390,10 @@ install_ttl_state() {
 
 install_mobileap_helper_script() {
     require_file "$MOBILEAP_HELPER_SRC"
-    cp -f "$MOBILEAP_HELPER_SRC" "$MOBILEAP_HELPER_SCRIPT"
-    chmod +x "$MOBILEAP_HELPER_SCRIPT"
+    atomic_copy "$MOBILEAP_HELPER_SRC" "$MOBILEAP_HELPER_SCRIPT" 755
 }
 
 maybe_install_bridge0_mac_config() {
-    MOBILEAP_CFG_TOUCHED="0"
-    rm -f "$MOBILEAP_RESULT_FILE" 2>/dev/null || true
-
     if [ ! -x "$MOBILEAP_HELPER_SCRIPT" ]; then
         warn "mobileap bridge0 MAC 辅助脚本缺失或不可执行: $MOBILEAP_HELPER_SCRIPT"
         return 0
@@ -313,15 +404,7 @@ maybe_install_bridge0_mac_config() {
     SIMPLEADMIN_FIX_BRIDGE0_MAC="${SIMPLEADMIN_FIX_BRIDGE0_MAC:-1}" \
     "$MOBILEAP_HELPER_SCRIPT" || warn "mobileap bridge0 MAC 辅助脚本执行失败"
 
-    if [ -f "$MOBILEAP_RESULT_FILE" ]; then
-        # shellcheck disable=SC1090
-        . "$MOBILEAP_RESULT_FILE" 2>/dev/null || true
-    fi
-
-    case "${MOBILEAP_CFG_TOUCHED:-0}" in
-        1) MOBILEAP_CFG_TOUCHED="1" ;;
-        *) MOBILEAP_CFG_TOUCHED="0" ;;
-    esac
+    # The current helper never requires a reboot. Do not evaluate its output.
 }
 
 install_simpleadmin_files() {
@@ -331,79 +414,73 @@ install_simpleadmin_files() {
     require_file "$SIMPLEADMIN_SRC/simplepasswd"
     require_file "$MOBILEAP_HELPER_SRC"
 
-    mkdir -p "$SIMPLEADMIN_DIR" "$SIMPLEADMIN_DIR/www" "$ROOT_BIN"
-
-    if [ -f "$SIMPLEADMIN_DIR/simpleadmin.auth" ] && ! is_valid_auth_file "$SIMPLEADMIN_DIR/simpleadmin.auth"; then
-        warn "现有认证文件为空或格式无效，已重置为默认 admin/admin"
-    fi
-
+    mkdir -p "$SIMPLEADMIN_DIR" "$ROOT_BIN"
+    [ "$(stat -c %u "$SIMPLEADMIN_DIR")" = "$EUID" ] || fail "安装目录所有者异常"
+    chmod 755 "$SIMPLEADMIN_DIR"
+    # No files from an older world-writable installation may redirect writes.
+    for entry in "$SIMPLEADMIN_DIR"/*; do
+        [ ! -L "$entry" ] || fail "安装目录存在符号链接，请先检查"
+        [ -e "$entry" ] || continue
+        [ "$(stat -c %u "$entry")" = "$EUID" ] || fail "安装目录文件属主异常"
+        if [ -f "$entry" ]; then
+            [ "$(stat -c %h "$entry")" = 1 ] || fail "安装目录存在硬链接，请先检查"
+            chmod go-w "$entry"
+        fi
+    done
+    mkdir -p "$SIMPLEADMIN_DIR/www"
+    rm -f "$SIMPLEADMIN_DIR/simpleadmin-httpd.new"
     # Finish and verify both copies before stopping the installed service.
     rm -rf "$SIMPLEADMIN_DIR/www.new"
     cp -f "$SIMPLEADMIN_SRC/simpleadmin-httpd.armv7" "$SIMPLEADMIN_DIR/simpleadmin-httpd.new"
     cp -r "$SIMPLEADMIN_SRC/www" "$SIMPLEADMIN_DIR/www.new"
     cmp "$SIMPLEADMIN_SRC/simpleadmin-httpd.armv7" "$SIMPLEADMIN_DIR/simpleadmin-httpd.new"
     (cd "$SIMPLEADMIN_DIR/www.new" && sed -n 's#  simpleadmin/www/#  #p' "$PKG_DIR/SHA256SUMS" | sha256sum -c -)
+    sync
+    backup_runtime
     stop_existing_simpleadmin_runtime
-    rm -rf "$SIMPLEADMIN_DIR/www" "$SIMPLEADMIN_DIR/console" "$SIMPLEADMIN_DIR/systemd"
+    if [ "$RESTORE" = 1 ]; then
+        mv "$SIMPLEADMIN_DIR/www" "$PREVIOUS/www"
+    else
+        rm -rf "$SIMPLEADMIN_DIR/www"
+    fi
+    rm -rf "$SIMPLEADMIN_DIR/console" "$SIMPLEADMIN_DIR/systemd"
     mkdir -p "$SIMPLEADMIN_DIR/systemd"
 
     mv -f "$SIMPLEADMIN_DIR/simpleadmin-httpd.new" "$SIMPLEADMIN_DIR/simpleadmin-httpd"
-    chmod 777 "$SIMPLEADMIN_DIR" "$SIMPLEADMIN_DIR/simpleadmin-httpd"
+    chmod 755 "$SIMPLEADMIN_DIR" "$SIMPLEADMIN_DIR/simpleadmin-httpd"
 
     mv "$SIMPLEADMIN_DIR/www.new" "$SIMPLEADMIN_DIR/www"
-    cp -f "$SIMPLEADMIN_SRC/check_web.sh" "$SIMPLEADMIN_SRC/run_simpleadmin.sh" "$SIMPLEADMIN_SRC/web_port.sh" "$SIMPLEADMIN_DIR/"
+    for entry in check_web.sh run_simpleadmin.sh web_port.sh; do
+        atomic_copy "$SIMPLEADMIN_SRC/$entry" "$SIMPLEADMIN_DIR/$entry" 755
+    done
     chmod 755 "$SIMPLEADMIN_DIR/check_web.sh" "$SIMPLEADMIN_DIR/run_simpleadmin.sh"
     install_http_port
 
-    cp -f "$SIMPLEADMIN_SRC/simplepasswd" "$ROOT_BIN/simplepasswd"
-    chmod +x "$ROOT_BIN/simplepasswd"
+    atomic_copy "$SIMPLEADMIN_SRC/simplepasswd" "$ROOT_BIN/simplepasswd" 755
 
     install_mobileap_helper_script
 
-    if ! is_valid_auth_file "$SIMPLEADMIN_DIR/simpleadmin.auth"; then
-        write_default_auth_file
-    fi
-    chmod 600 "$SIMPLEADMIN_DIR/simpleadmin.auth"
+    if [ -f "$SIMPLEADMIN_DIR/simpleadmin.auth" ]; then chmod 600 "$SIMPLEADMIN_DIR/simpleadmin.auth"; fi
 
     cp -f "$SIMPLEADMIN_SRC/systemd/$SYSTEMD_UNIT" "$SIMPLEADMIN_DIR/systemd/$SYSTEMD_UNIT"
     cp -f "$SIMPLEADMIN_SRC/systemd/$OTA_UNIT" "$SIMPLEADMIN_DIR/systemd/$OTA_UNIT"
+    chmod 644 "$SIMPLEADMIN_DIR/systemd/"*.service
     install_fallback_scripts
     install_systemd_unit || warn "systemd 服务无法安装到 /lib/systemd/system；如果服务无法启动，将使用 post_boot 兜底"
 }
 
 install_fallback_scripts() {
-    cp -f "$SIMPLEADMIN_SRC/runtime_processes.sh" "$SIMPLEADMIN_DIR/runtime_processes.sh"
-    cat > "$PORT_PREPARE_SCRIPT" <<'EOF'
+    atomic_copy "$SIMPLEADMIN_SRC/runtime_processes.sh" "$SIMPLEADMIN_DIR/runtime_processes.sh" 755
+    local script
+    cat > "$PORT_PREPARE_SCRIPT.new" <<'EOF'
 #!/bin/sh
 . /usrdata/simpleadmin/runtime_processes.sh
 . /usrdata/simpleadmin/web_port.sh
 HTTP_PORT="$(simpleadmin_read_http_port)" || exit 1
 PORT_HEX="$(printf '%04X' "$HTTP_PORT")"
 
-preserve_cellular_web_blocks() {
-    [ "$HTTP_PORT" != 80 ] || return 0
-    for interface_path in /sys/class/net/rmnet*; do
-        [ -e "$interface_path" ] || continue
-        interface="${interface_path##*/}"
-        # Carry over the firmware's explicit cellular HTTP block, if present.
-        if iptables -C INPUT -i "$interface" -p tcp --dport 80 -j DROP >/dev/null 2>&1; then
-            if iptables -C INPUT -i "$interface" -p tcp --dport "$HTTP_PORT" -j DROP >/dev/null 2>&1; then
-                iptables -D INPUT -i "$interface" -p tcp --dport "$HTTP_PORT" -j DROP || return 1
-            fi
-            iptables -I INPUT 1 -i "$interface" -p tcp --dport "$HTTP_PORT" -j DROP || return 1
-        fi
-    done
-    return 0
-}
-
 open_web_port() {
-    if command -v iptables >/dev/null 2>&1; then
-        iptables -C INPUT -p tcp --dport "$HTTP_PORT" -j ACCEPT >/dev/null 2>&1 ||
-            iptables -I INPUT 1 -p tcp --dport "$HTTP_PORT" -j ACCEPT || return 1
-        preserve_cellular_web_blocks || return 1
-    else
-        echo "[警告] 未找到 iptables，请检查固件防火墙是否允许 TCP $HTTP_PORT" >&2
-    fi
+    simpleadmin_open_web "$HTTP_PORT"
 }
 
 web_listener_inodes() {
@@ -449,7 +526,7 @@ open_web_port || exit 1
 stop_known_web_conflicts
 wait_for_web_port_free
 EOF
-    cat > "$FALLBACK_START_SCRIPT" <<'EOF'
+    cat > "$FALLBACK_START_SCRIPT.new" <<'EOF'
 #!/bin/sh
 SIMPLEADMIN_DIR=/usrdata/simpleadmin
 . "$SIMPLEADMIN_DIR/runtime_processes.sh"
@@ -463,14 +540,17 @@ nohup "$SIMPLEADMIN_DIR/run_simpleadmin.sh" >/dev/null 2>&1 < /dev/null &
 sleep 2
 bash "$SIMPLEADMIN_DIR/check_web.sh"
 EOF
-    cat > "$FALLBACK_STOP_SCRIPT" <<'EOF'
+    cat > "$FALLBACK_STOP_SCRIPT.new" <<'EOF'
 #!/bin/sh
 . /usrdata/simpleadmin/runtime_processes.sh
 stop_runtime_kind server
 cleanup_legacy_at_bridges
 rm -f /tmp/simpleadmin-httpd.pid
 EOF
-    chmod 755 "$FALLBACK_START_SCRIPT" "$FALLBACK_STOP_SCRIPT" "$PORT_PREPARE_SCRIPT" "$SIMPLEADMIN_DIR/runtime_processes.sh"
+    for script in "$FALLBACK_START_SCRIPT" "$FALLBACK_STOP_SCRIPT" "$PORT_PREPARE_SCRIPT"; do
+        chmod 755 "$script.new"
+        mv -f "$script.new" "$script"
+    done
 }
 
 install_systemd_unit() {
@@ -480,9 +560,9 @@ install_systemd_unit() {
 
     mkdir -p "$WANTS_DIR" 2>/dev/null || return 1
     remove_stale_etc_unit
-    cp -f "$SIMPLEADMIN_DIR/systemd/$SYSTEMD_UNIT" "$SYSTEMD_DIR/$SYSTEMD_UNIT" || return 1
+    atomic_copy "$SIMPLEADMIN_DIR/systemd/$SYSTEMD_UNIT" "$SYSTEMD_DIR/$SYSTEMD_UNIT" 644 || return 1
     # Started on demand for online updates, never at boot.
-    cp -f "$SIMPLEADMIN_DIR/systemd/$OTA_UNIT" "$SYSTEMD_DIR/$OTA_UNIT" || warn "在线更新服务单元安装失败，在线更新将不可用"
+    atomic_copy "$SIMPLEADMIN_DIR/systemd/$OTA_UNIT" "$SYSTEMD_DIR/$OTA_UNIT" 644 || warn "在线更新服务单元安装失败，在线更新将不可用"
     link_unit "$SYSTEMD_UNIT" || return 1
     SERVICE_UNIT_INSTALLED="1"
     log "systemd 服务已安装: $SYSTEMD_DIR/$SYSTEMD_UNIT"
@@ -492,14 +572,19 @@ install_systemd_unit() {
 start_fallback_service() {
     log "正在使用 /usrdata 后台模式启动 SimpleAdmin Rust"
     "$FALLBACK_STOP_SCRIPT" >/dev/null 2>&1 || true
-    if "$FALLBACK_START_SCRIPT" >/tmp/simpleadmin-fallback-start.out 2>&1; then
+    local log_file
+    log_file="$(mktemp /tmp/simpleadmin-fallback-start.XXXXXX)" || fail "后台启动日志创建失败"
+    if "$FALLBACK_START_SCRIPT" >"$log_file" 2>&1; then
+        rm -f "$log_file"
         log "后台进程启动完成"
     else
-        if grep -Eq "端口已被占用|端口仍被占用|port .* is already in use" /tmp/simpleadmin-fallback-start.out 2>/dev/null; then
+        if grep -Eq "端口已被占用|端口仍被占用|port .* is already in use" "$log_file" 2>/dev/null; then
             warn "$HTTP_PORT 端口已被占用，SimpleAdmin Rust 无法绑定 :$HTTP_PORT"
-            cat /tmp/simpleadmin-fallback-start.out 2>/dev/null || true
+            cat "$log_file" 2>/dev/null || true
+            rm -f "$log_file"
             fail "请在安装器中选择空闲端口，或先停止占用 $HTTP_PORT 端口的服务"
         fi
+        mv -f "$log_file" /tmp/simpleadmin-fallback-start.out || true
         warn "后台启动失败，详情请查看 /tmp/simpleadmin-fallback-start.out"
         fail "simpleadmin-httpd 后台启动失败"
     fi
@@ -524,7 +609,7 @@ restart_services() {
     fi
     systemctl stop "$SYSTEMD_UNIT" >/dev/null 2>&1 || true
     systemctl disable "$SYSTEMD_UNIT" >/dev/null 2>&1 || true
-    remove_systemd_unit_files
+    # Keep the unit available until the fallback passes its health check.
     systemctl daemon-reload >/dev/null 2>&1 || true
     install_post_boot_autostart || fail "无法安装开机自启动，请检查固件的 systemd/post_boot 支持"
     start_fallback_service
@@ -543,12 +628,12 @@ reset_install_runtime_markers() {
 write_reboot_marker_if_mobileap_cfg_touched() {
     rm -f "$REBOOT_MARKER_FILE" "$INSTALL_RESULT_FILE" 2>/dev/null || true
     # Persisting the live bridge MAC needs no runtime network changes.
-    echo "REBOOT_REQUIRED=0" > "$INSTALL_RESULT_FILE" 2>/dev/null || true
 }
 
 main() {
     [ -d "$SIMPLEADMIN_SRC" ] || fail "安装包不完整: $SIMPLEADMIN_SRC"
     log "开始安装 SimpleAdmin Rust 和 Rust 原生 SMD AT 服务"
+    trap 'finish_install "$?"' EXIT
     reset_install_runtime_markers
     preflight
     remount_rw
@@ -560,13 +645,19 @@ main() {
         rm -f "$PKG_DIR/install-credentials.json"
         log "所选账号密码已保存"
     fi
-    SIMPLEADMIN_MANAGE_ROOTFS=0 "$SIMPLEADMIN_DIR/simpleadmin-httpd" root-password-init || fail "初始化系统 root 密码失败"
+    is_valid_auth_file "$SIMPLEADMIN_DIR/simpleadmin.auth" || fail "未能建立 Web 认证文件"
     maybe_install_bridge0_mac_config
+    sync
     restart_services
+    RESTORE=0
+    if [ -n "$PREVIOUS_PORT" ] && [ "$PREVIOUS_PORT" != "$HTTP_PORT" ]; then
+        simpleadmin_firewall remove "$PREVIOUS_PORT" || warn "旧管理端口规则清理失败"
+    fi
+    if [ -n "$PREVIOUS" ]; then rm -rf "$PREVIOUS"; fi
     remount_ro
     write_reboot_marker_if_mobileap_cfg_touched
     write_install_success_result
-    log "安装完成。账号密码按本次选择保存；未自定义时首次使用 admin，升级保留原值"
+    log "安装完成。账号密码按本次选择保存；未选择修改的密码保持不变"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

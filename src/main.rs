@@ -130,18 +130,23 @@ fn entry() -> Result<()> {
             arg.insert(0, '-')
         }
     }
+    if args.get(1).is_some_and(|arg| arg == "--build-version") {
+        println!(concat!(
+            "simpleadmin-httpd/",
+            env!("CARGO_PKG_VERSION"),
+            "/"
+        ));
+        return Ok(());
+    }
     let sub = args.get(1).map(String::as_str).unwrap_or("");
     if sub == "install-credentials" {
-        return install_credentials::run(args.iter().any(|arg| arg == "--check"));
+        return install_credentials::run(
+            args.iter().any(|arg| arg == "--check"),
+            args.iter().any(|arg| arg == "--require-web"),
+        );
     }
     if sub == "root-password-init" {
-        let store = persistence::Store::new(false);
-        let marker = PathBuf::from("/usrdata/simpleadmin/root-password.initialized");
-        if !marker.exists() {
-            auth::change_root(&store, "", "admin", true)?;
-            store.write(&marker, b"1\n", 0o600)?
-        }
-        return Ok(());
+        anyhow::bail!("explicit root credentials required")
     }
     if sub == "passwd" {
         use std::io::Read;

@@ -39,11 +39,11 @@ const WIDTH: i32 = 400;
 const HEIGHT: i32 = 184;
 const BAND: i32 = 112;
 
+static STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 
 struct Ui {
     app: Arc<App>,
-    url: String,
     dpi: u32,
     font: HFONT,
     title_font: HFONT,
@@ -112,19 +112,18 @@ unsafe fn load_icon(size: i32) -> HICON {
 
 /// Creates fonts and the icon for `dpi` and places the buttons.
 unsafe fn apply_dpi(dpi: u32) {
-    let (buttons, font_handle) = UI.with(|cell| {
+    let (buttons, font_handle, old, old_title) = UI.with(|cell| {
         let mut cell = cell.borrow_mut();
         let ui = cell.as_mut().unwrap();
+        let (old, old_title) = (ui.font, ui.title_font);
         unsafe {
-            DeleteObject(ui.font);
-            DeleteObject(ui.title_font);
             DestroyIcon(ui.icon);
             ui.dpi = dpi;
             ui.font = font(90, FW_NORMAL, dpi);
             ui.title_font = font(120, FW_SEMIBOLD, dpi);
             ui.icon = load_icon(px(48, dpi));
         }
-        (ui.buttons, ui.font)
+        (ui.buttons, ui.font, old, old_title)
     });
     let places = [(174, 104), (288, 88)];
     for (button, (left, width)) in buttons.into_iter().zip(places) {
@@ -140,6 +139,10 @@ unsafe fn apply_dpi(dpi: u32) {
             );
             SendMessageW(button, WM_SETFONT, font_handle as WPARAM, 1);
         }
+    }
+    unsafe {
+        DeleteObject(old);
+        DeleteObject(old_title);
     }
 }
 
@@ -283,7 +286,8 @@ unsafe extern "system" fn window_proc(
             WM_COMMAND => {
                 match wparam & 0xffff {
                     ID_OPEN => {
-                        let url = UI.with(|cell| cell.borrow().as_ref().map(|ui| ui.url.clone()));
+                        let url =
+                            UI.with(|cell| cell.borrow().as_ref().map(|ui| ui.app.launch_url()));
                         if let Some(url) = url {
                             let _ = crate::open_url(&url);
                         }
@@ -346,7 +350,7 @@ unsafe extern "system" fn window_proc(
 }
 
 /// Shows the window and runs its message loop until the user closes it or the server stops.
-pub fn run(app: Arc<App>, url: String) -> Result<()> {
+pub fn run(app: Arc<App>) -> Result<()> {
     unsafe {
         let instance = GetModuleHandleW(null());
         let class = wide(CLASS);
@@ -412,7 +416,6 @@ pub fn run(app: Arc<App>, url: String) -> Result<()> {
         UI.with(|cell| {
             *cell.borrow_mut() = Some(Ui {
                 app,
-                url,
                 dpi: 96,
                 font: null_mut(),
                 title_font: null_mut(),
@@ -442,6 +445,9 @@ pub fn run(app: Arc<App>, url: String) -> Result<()> {
             SWP_NOZORDER,
         );
         WINDOW.store(hwnd as isize, Ordering::SeqCst);
+        if STOPPED.load(Ordering::SeqCst) {
+            PostMessageW(hwnd, WM_SERVER_STOPPED, 0, 0);
+        }
         SetTimer(hwnd, 1, 1000, None);
         ShowWindow(hwnd, SW_SHOWNORMAL);
         SetFocus(buttons[0]);
@@ -465,6 +471,7 @@ pub fn run(app: Arc<App>, url: String) -> Result<()> {
 
 /// Closes the window after the server has stopped, e.g. through "退出" on the page.
 pub fn server_stopped() {
+    STOPPED.store(true, Ordering::SeqCst);
     let hwnd = WINDOW.load(Ordering::SeqCst);
     if hwnd != 0 {
         unsafe { PostMessageW(hwnd as HWND, WM_SERVER_STOPPED, 0, 0) };

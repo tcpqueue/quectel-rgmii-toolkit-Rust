@@ -135,6 +135,7 @@ struct Inner {
 
 pub struct App {
     pub token: String,
+    launch: Mutex<Option<(String, Instant)>>,
     pub port: u16,
     pub adb: Adb,
     pub development: PathBuf,
@@ -157,6 +158,7 @@ impl App {
         data_dir: PathBuf,
     ) -> Arc<Self> {
         Arc::new(Self {
+            launch: Mutex::new(None),
             token,
             port,
             adb,
@@ -169,6 +171,12 @@ impl App {
             page_seen: Mutex::new(None),
             shutdown: tokio::sync::Notify::new(),
         })
+    }
+    pub fn launch_url(&self) -> String {
+        let ticket = hex::encode(rand::random::<[u8; 32]>());
+        let url = format!("http://127.0.0.1:{}/?k={ticket}", self.port);
+        *self.launch.lock().unwrap() = Some((ticket, Instant::now()));
+        url
     }
     pub fn reports(&self) -> PathBuf {
         self.data_dir.join("Reports")
@@ -370,10 +378,18 @@ struct Launch {
 }
 async fn index(State(app): State<Arc<App>>, Query(launch): Query<Launch>) -> Response {
     if let Some(token) = launch.k {
-        if !constant_eq(&token, &app.token) {
-            return failure(StatusCode::FORBIDDEN, "invalid launch token");
+        let mut pending = app.launch.lock().unwrap();
+        if !pending.as_ref().is_some_and(|(key, issued)| {
+            issued.elapsed() < Duration::from_secs(120) && constant_eq(&token, key)
+        }) {
+            return failure(StatusCode::FORBIDDEN, "invalid or expired launch token");
         }
-        // Move the token from the address bar into an HttpOnly cookie.
+        *pending = None;
+        let _ = crate::write_private(
+            &app.data_dir.join("installer.url"),
+            &format!("http://127.0.0.1:{}/", app.port),
+        );
+        // Exchange once. The session credential never appears in the URL.
         let mut response = Redirect::to("/").into_response();
         response.headers_mut().insert(
             header::SET_COOKIE,
@@ -438,12 +454,18 @@ async fn refresh_devices(State(app): State<Arc<App>>) -> Response {
     if app.lock().busy.is_some() || app.scanning.swap(true, Ordering::SeqCst) {
         return accepted();
     }
-    let adb = app.adb.clone();
-    let result = tokio::task::spawn_blocking(move || adb.devices())
-        .await
-        .unwrap_or_else(|e| Err(e.into()));
-    {
-        let mut inner = app.lock();
+    struct Scan(Arc<App>);
+    impl Drop for Scan {
+        fn drop(&mut self) {
+            self.0.scanning.store(false, Ordering::SeqCst);
+        }
+    }
+    // The blocking task outlives a cancelled browser request and owns the guard.
+    let guard = Scan(app);
+    let _ = tokio::task::spawn_blocking(move || {
+        let guard = guard;
+        let result = guard.0.adb.devices();
+        let mut inner = guard.0.lock();
         inner.devices_scanned = true;
         match result {
             Ok(devices) => {
@@ -452,8 +474,8 @@ async fn refresh_devices(State(app): State<Arc<App>>) -> Response {
             }
             Err(e) => inner.devices_error = Some(e.to_string()),
         }
-    }
-    app.scanning.store(false, Ordering::SeqCst);
+    })
+    .await;
     accepted()
 }
 

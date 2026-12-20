@@ -356,7 +356,15 @@ impl Monitor {
             }
         }
         // A failed query says nothing about the radio; it must not read as a lost signal.
-        if !raw.contains("ERROR") {
+        if !raw.contains("ERROR")
+            || (parser::text(&data, "network_mode") == "未插卡"
+                && raw
+                    .lines()
+                    .any(|l| l.trim().starts_with("+QSIMSTAT:") || l.trim() == "+CME ERROR: 10"))
+            || raw
+                .lines()
+                .any(|l| l.trim().starts_with("+QENG: \"servingcell\",\"SEARCH\""))
+        {
             self.events.observe_dashboard(&data);
         }
         data
@@ -400,9 +408,11 @@ impl Monitor {
             let mut client4 = None;
             let mut client6 = None;
             let mut seq = 0u16;
+            let mut last_echo = None;
             loop {
                 let current = *schedule.borrow_and_update();
                 if !current.ping_enabled {
+                    last_echo = None;
                     // Dropping the last client also stops its receiver and closes its socket.
                     client4 = None;
                     client6 = None;
@@ -458,14 +468,28 @@ impl Monitor {
                     ip = "192.0.2.1".into();
                 } else {
                     let deadline = started + budget;
-                    let address = tokio::select! {
-                        address = resolver.resolve(&target, deadline) => address,
+                    // DNS and the uplink often fail together. Only reuse a recent address that
+                    // actually answered this target. A slow lookup must leave time for a real echo.
+                    let fallback = recent_echo(last_echo, generation, Instant::now());
+                    let lookup_until = if fallback.is_some() {
+                        started + Duration::from_millis(100)
+                    } else {
+                        deadline
+                    };
+                    let resolved = tokio::select! {
+                        address = resolver.resolve(&target, lookup_until) => address,
                         changed = schedule.changed() => {
                             if changed.is_err() { return; }
                             continue;
                         }
                     };
-                    if let Some(address) = address {
+                    if resolved.is_some() && resolved != fallback {
+                        last_echo = None;
+                    }
+                    if let Some(address) = resolved
+                        .or(fallback)
+                        .filter(|_| tokio::time::Instant::now() < deadline)
+                    {
                         ip = address.to_string();
                         let slot = if address.is_ipv4() {
                             &mut client4
@@ -509,6 +533,9 @@ impl Monitor {
                             drop(pinger);
                             match result {
                                 Ok(Ok((_, rtt))) => {
+                                    if resolved.is_some() {
+                                        last_echo = Some((generation, address, Instant::now()));
+                                    }
                                     sample.status = 0;
                                     sample.rtt =
                                         (rtt.as_secs_f64() * 10000.0).round().min(65534.0) as u16
@@ -1056,4 +1083,29 @@ mod tests {
         assert_eq!(normalize(" WWW.BAIDU.COM. ").unwrap(), "www.baidu.com");
         assert_eq!(normalize("::1").unwrap(), "::1");
     }
+}
+
+type EchoAddress = (u64, std::net::IpAddr, Instant);
+fn recent_echo(
+    last: Option<EchoAddress>,
+    generation: u64,
+    now: Instant,
+) -> Option<std::net::IpAddr> {
+    let (old, ip, stamp) = last?;
+    (old == generation && now.saturating_duration_since(stamp) < Duration::from_secs(600))
+        .then_some(ip)
+}
+
+#[test]
+fn dns_fallback_is_bounded_and_target_specific() {
+    let now = Instant::now();
+    let ip = "192.0.2.1".parse().unwrap();
+    let last = Some((1, ip, now));
+    assert_eq!(
+        recent_echo(last, 1, now + Duration::from_secs(125)),
+        Some(ip)
+    );
+    assert_eq!(recent_echo(last, 1, now + Duration::from_secs(600)), None);
+    assert_eq!(recent_echo(last, 2, now), None);
+    assert_eq!(recent_echo(None, 1, now), None);
 }

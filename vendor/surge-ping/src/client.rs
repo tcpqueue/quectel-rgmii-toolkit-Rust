@@ -225,15 +225,17 @@ impl ReplyMap {
 pub struct Client {
     socket: AsyncSocket,
     reply_map: ReplyMap,
-    recv: Arc<JoinHandle<()>>,
+    _receiver: Arc<ReceiverTask>,
 }
-
-impl Drop for Client {
+// The final Arc destructor runs exactly once even if two clients drop concurrently.
+struct ReceiverTask {
+    task: JoinHandle<()>,
+    replies: ReplyMap,
+}
+impl Drop for ReceiverTask {
     fn drop(&mut self) {
-        if Arc::strong_count(&self.recv) <= 1 {
-            self.reply_map.mark_destroyed();
-            self.recv.abort();
-        }
+        self.replies.mark_destroyed();
+        self.task.abort();
     }
 }
 
@@ -246,8 +248,11 @@ impl Client {
         let recv = task::spawn(recv_task(socket.clone(), reply_map.clone()));
         Ok(Self {
             socket,
+            _receiver: Arc::new(ReceiverTask {
+                task: recv,
+                replies: reply_map.clone(),
+            }),
             reply_map,
-            recv: Arc::new(recv),
         })
     }
 
@@ -275,12 +280,16 @@ async fn recv_task(socket: AsyncSocket, reply_map: ReplyMap) {
             Ok((sz, addr)) => {
                 let timestamp = Instant::now();
                 let message = &buf[..sz];
-                let local_addr = socket.local_addr().unwrap().ip();
+
                 let packet = {
                     let result = match addr.ip() {
                         IpAddr::V4(src_addr) => {
-                            let local_addr_ip4 = match local_addr {
-                                IpAddr::V4(local_addr_ip4) => local_addr_ip4,
+                            let local_addr_ip4 = match socket.local_addr().map(|addr| addr.ip()) {
+                                Ok(IpAddr::V4(local_addr_ip4)) => local_addr_ip4,
+                                Err(_) => {
+                                    reply_map.mark_destroyed();
+                                    return;
+                                }
                                 _ => continue,
                             };
 
@@ -305,6 +314,14 @@ async fn recv_task(socket: AsyncSocket, reply_map: ReplyMap) {
                     }
                 };
 
+                // Quoted identifiers in ICMP error packets do not establish connectivity.
+                match &packet {
+                    IcmpPacket::V4(p)
+                        if p.get_icmp_type() == pnet_packet::icmp::IcmpTypes::EchoReply => {}
+                    IcmpPacket::V6(p)
+                        if p.get_icmpv6_type() == pnet_packet::icmpv6::Icmpv6Types::EchoReply => {}
+                    _ => continue,
+                }
                 let ident = if is_linux_icmp_socket!(socket.get_type()) {
                     None
                 } else {
@@ -338,7 +355,10 @@ mod tests {
         let client = Client {
             socket,
             reply_map: replies.clone(),
-            recv: Arc::new(receiver),
+            _receiver: Arc::new(ReceiverTask {
+                task: receiver,
+                replies: replies.clone(),
+            }),
         };
         drop(client.clone());
         let pending = replies

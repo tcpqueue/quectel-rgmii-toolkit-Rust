@@ -95,7 +95,7 @@
   }
   // Rough cellular cost of the latency probe: 32-byte ICMP payload plus IPv4/ICMP headers, both ways.
   function pingDailyMegabytes(schedule) {
-    return schedule.ping_enabled ? (86400 / schedule.ping_interval) * 120 / 1048576 : 0;
+    return schedule.ping_enabled && schedule.ping_interval > 0 ? (86400 / schedule.ping_interval) * 120 / 1048576 : 0;
   }
   global.SimpleAdminMonitor = { chartOptions, number, statusNames, availableRadioModes, mergeSnapshot, pollDelay, pingDailyMegabytes };
 
@@ -112,6 +112,7 @@
     let timer = null;
     let controller = null;
     let fetching = false;
+    let failures = 0;
     let requestEpoch = 0;
     let app;
     const active = () => !document.hidden && !!document.querySelector('#page-dashboard.active');
@@ -221,16 +222,20 @@
             const data = await response.json();
             if (epoch !== requestEpoch) return;
             this.error = '';
-            update(data);
-          } catch (error) {
-            // stop() aborts on navigation; only failures and real timeouts are read errors.
+            failures = 0;
+          update(data);
+        } catch (error) {
+          // stop() aborts on navigation; only failures and real timeouts are read errors.
             const cancelled = error.name === 'AbortError' && !timedOut;
-            if (!cancelled && active() && epoch === requestEpoch) this.error = '无法读取监控数据';
+            if (!cancelled && active() && epoch === requestEpoch) {
+            failures = Math.min(failures + 1, 5);
+            this.error = '无法读取监控数据';
+          }
           } finally {
             clearTimeout(deadline);
             fetching = false;
             controller = null;
-            if (active() && !this.saving) timer = setTimeout(() => this.refresh(), pollDelay(this.schedule));
+            if (active() && !this.saving) timer = setTimeout(() => this.refresh(), Math.min(30000, pollDelay(this.schedule) * 2 ** failures));
           }
         },
         async saveTarget() {
@@ -259,7 +264,7 @@
         }
       }
     }).mount(element);
-    const visibility = () => { stop(); if (active()) { app.$nextTick(render); app.refresh(); } };
+    const visibility = () => { failures = 0; stop(); if (active()) { app.$nextTick(render); app.refresh(); } };
     global.addEventListener('simpleadmin:page-changed', visibility);
     global.addEventListener('simpleadmin:language-changed', render);
     document.addEventListener('visibilitychange', visibility);

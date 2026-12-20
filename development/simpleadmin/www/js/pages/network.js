@@ -235,7 +235,7 @@ function cellLocking() {
         _bandsFetchInFlight: {},
         _bandsRetryTimers: {},
         _bandsRetryCount: {},
-        _initialized: false,
+        _initialized: false, networkReady: false, savingNetwork: false, scanPending: false, scanFailures: 0,
         _currentSettingsFetchInFlight: null,
         model: "-",
         _modelFetchInFlight: null,
@@ -270,9 +270,20 @@ function cellLocking() {
         // 扫描在后台进行，页面轮询 scan_status；每种扫描的最近结果在模块内存里保留 10 分钟。
         scanState: null, scanTimer: null, scanAge: null,
         async loadScanStatus() {
+          if (this.scanPending || document.hidden) return;
+          this.scanPending = true;
           try {
             this.applyScanStatus(await SimpleAdmin.Api.networkData({ action: 'scan_status' }), false);
-          } catch (_) {}
+            this.scanFailures = 0;
+          } catch (error) {
+            clearTimeout(this.scanTimer);
+            if (++this.scanFailures >= 3) {
+              this.isLoading = this.isCellScanning = false;
+              this.scanNote = error.message || this.tr('读取失败');
+            } else if (SimpleAdmin.Spa.current() === 'cells') {
+              this.scanTimer = setTimeout(() => this.loadScanStatus(), this.scanFailures * 2000);
+            }
+          } finally { this.scanPending = false; }
         },
         applyScanStatus(data, started) {
           clearTimeout(this.scanTimer);
@@ -284,7 +295,7 @@ function cellLocking() {
             this.isCellScanning = true;
             this.scanKind = running.kind;
             if (running.kind === 'full') this.cellScanMode = running.mode;
-            this.scanTimer = setTimeout(() => this.loadScanStatus(), running.kind === 'neighbour' ? 700 : 3000);
+            if (!document.hidden && SimpleAdmin.Spa.current()==='cells') this.scanTimer = setTimeout(() => this.loadScanStatus(), running.kind === 'neighbour' ? 700 : 3000);
             return;
           }
           const wasScanning = this.isCellScanning;
@@ -604,19 +615,20 @@ function cellLocking() {
                 this.loadScanStatus();
                 if(!this.lockTimer) this.lockTimer=setInterval(()=>this.refreshCellLocks().catch(()=>{}),5000);
               }else{
+                clearTimeout(this.scanTimer);
                 clearInterval(this.lockTimer);
                 this.lockTimer=null;
               }
               if(!document.hidden && (view==='bands'||view==='cells')) this.loadFreqLock();
+              else clearTimeout(this.freqTimer);
             };
             document.addEventListener('visibilitychange',sync);
             window.addEventListener('simpleadmin:page-changed',sync);sync();
           }
           // 初始化时，禁止用户操作（还没有准备好）
-          this._initialized = false;
+          this._initialized = this.networkReady = false;
           this.loadPdp(true);            // PDP 与功能开关独立加载，不阻塞频段查询
           this.loadMbn();
-          this.loadFreqLock();
 
           await this.getModel();          // 先确定型号
           this.applyModelBands();        // 型号可用后立刻得到当前可用频段
@@ -629,7 +641,7 @@ function cellLocking() {
           //this.clearTableRowsBodyCellScan();
 
           // 初始化完成后，允许处理用户操作
-          this._initialized = true;
+          this._initialized = this.networkReady = true;
         },
 
         getBandCheckboxes(mode) {
@@ -768,10 +780,12 @@ function cellLocking() {
         // ---------- 5G 频点锁定 ----------
         // LTE 频点锁定在 RM520N-EU 上会让基带崩溃，所以只提供 NR。SCS 填错同样可能崩溃，后端会按频段校验。
         freq: { module: null, saved: null, phase: '', guard: 'idle', error: '', cell_lock_nr: false, allowed_bands: null },
-        freqLoaded: false, freqBusy: false, freqMessage: '', freqFailed: false, freqTimer: null,
+        freqLoaded: false, freqLoading: false, freqBusy: false, freqMessage: '', freqFailed: false, freqTimer: null,
         freqEntries: [{ arfcn: '', scs: '' }],
         freqPersistence: 'temporary',
         async loadFreqLock() {
+          if (this.freqLoading) return;
+          this.freqLoading = true;
           try {
             const data = await SimpleAdmin.Api.networkData({ action: 'freq_lock' });
             if (data && data.ok !== false) this.freq = Object.assign({}, this.freq, data);
@@ -779,13 +793,14 @@ function cellLocking() {
             this.freqFailed = true;
             this.freqMessage = this.tr('读取失败') + (error.message ? ' · ' + error.message : '');
           } finally {
+            this.freqLoading = false;
             this.freqLoaded = true;
           }
           clearTimeout(this.freqTimer);
           if (this.freq.guard === 'checking') {
             this.freqMessage = this.tr('已锁定，正在确认能否找到小区');
             this.freqFailed = false;
-            this.freqTimer = setTimeout(() => this.loadFreqLock(), 3000);
+            if (!document.hidden && ['bands','cells'].includes(SimpleAdmin.Spa.current())) this.freqTimer = setTimeout(() => this.loadFreqLock(), 3000);
           } else if (this.freqFollow) {
             this.freqFollow = false;
             this.freqFailed = this.freq.guard === 'reverted' || this.freq.guard === 'failed';
@@ -966,7 +981,11 @@ function cellLocking() {
         },
 
         async resetBandLocking() {
-          await SimpleAdmin.Api.networkData({ action: 'reset_bands', lte: this.lte_bands, nsa: this.nsa_bands, sa: this.sa_bands });
+          if (this.savingNetwork) return;
+          this.savingNetwork = true;
+          try {
+          const result = await SimpleAdmin.Api.networkData({ action: 'reset_bands', lte: this.lte_bands, nsa: this.nsa_bands, sa: this.sa_bands });
+          if (!result || result.ok === false) throw new Error(result?.error || result?.response || this.tr('保存失败'));
           this.locked_lte_bands = null;
           this.locked_nsa_bands = null;
           this.locked_sa_bands = null;
@@ -975,15 +994,19 @@ function cellLocking() {
             this.getSupportedBands(true, 'ALL'),
             this.getCurrentSettings()
           ]);
+          } catch (error) { alert(error.message); }
+          finally { this.savingNetwork = false; }
         },
 
         async saveChanges() {
+          if (!this.networkReady || this.savingNetwork) return;
           const newApn = this.newApn;
           const prefNetworkMode = this.prefNetworkMode;
 
           const payload = { action: 'save_settings' };
           if (this.newPdpType !== null || newApn !== null) {
-            payload.pdpType = this.newPdpType || this.pdpType || 'IPV4V6';
+            payload.pdpType = this.newPdpType || this.pdpType;
+            if (!payload.pdpType || payload.pdpType === '-') { alert(this.tr('读取失败')); return; }
             payload.apn = (newApn !== null && newApn !== '') ? newApn : (this.apn !== '-' ? this.apn : '');
           }
           if (this.nrModeControlNew !== null && this.nrModeControlNew !== this.nrModeControlCurrent) {
@@ -992,15 +1015,19 @@ function cellLocking() {
           if (prefNetworkMode !== null) {
             payload.modePref = prefNetworkMode;
           }
-          if (!payload.apn && !payload.modePref && payload.nrDisableMode === undefined) {
+          if (!payload.apn && !payload.pdpType && !payload.modePref && payload.nrDisableMode === undefined) {
             alert("没有做出更改");
             return;
           }
 
-          await SimpleAdmin.Api.networkData(payload);
-          await this.startModalCountdown(3);
-          //await this.getCurrentSettings();
-          await this.init();
+          this.savingNetwork = true;
+          try {
+            const result = await SimpleAdmin.Api.networkData(payload);
+            if (!result || result.ok === false) throw new Error(result?.error || result?.response || this.tr('保存失败'));
+            await this.startModalCountdown(3);
+            await this.init();
+          } catch (error) { alert(error.message); }
+          finally { this.savingNetwork = false; }
         },
 
         async getModel() {

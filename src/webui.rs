@@ -45,11 +45,19 @@ pub async fn serve(app: Arc<App>, mut listener: TcpListener) -> anyhow::Result<(
     *app.webui.address.lock().unwrap() = Some(listener.local_addr()?);
     let permits = Arc::new(tokio::sync::Semaphore::new(32));
     loop {
+        let old_port = listener.local_addr()?.port();
         tokio::select! {
-            result = crate::http::serve_with_permits(listener, app.router(), permits.clone()) => { result?; return Ok(()); },
+            result = crate::http::serve_with_permits(listener, app.router(), permits.clone()) => {
+                result?;
+                return Ok(());
+            }
             _ = app.webui.changed.notified() => {
-                listener = app.webui.next.lock().unwrap().take().ok_or_else(|| anyhow::anyhow!("missing replacement listener"))?;
-            },
+                listener = app.webui.next.lock().unwrap().take()
+                    .ok_or_else(|| anyhow::anyhow!("missing replacement listener"))?;
+                if !app.config.mock {
+                    let _ = firewall("remove", old_port).await;
+                }
+            }
             _ = tokio::signal::ctrl_c() => return Ok(()),
         }
     }
@@ -111,7 +119,7 @@ pub async fn change_port(
         Ok(listener) => listener,
         Err(_) => return failure(409, "HTTP port is already in use or unavailable"),
     };
-    if !app.config.mock && firewall(port).await.is_err() {
+    if !app.config.mock && firewall("install", port).await.is_err() {
         return failure(
             500,
             "Unable to configure HTTP firewall; current port was kept",
@@ -129,6 +137,10 @@ pub async fn change_port(
         Ok(Err(_)) | Err(_) => (false, None),
     };
     if !saved {
+        drop(listener);
+        if !app.config.mock {
+            let _ = firewall("remove", port).await;
+        }
         return failure(500, "HTTP port was not saved; current port was kept");
     }
     *app.webui.address.lock().unwrap() = Some(address);
@@ -139,52 +151,19 @@ pub async fn change_port(
         json!({"ok":true,"changed":true,"http_port":port,"warning":warning}),
     )
 }
-async fn iptables(args: &[&str]) -> anyhow::Result<bool> {
-    let mut command = tokio::process::Command::new("iptables");
-    command.args(args).kill_on_drop(true);
-    let result = tokio::time::timeout(Duration::from_secs(5), command.output()).await??;
-    Ok(result.status.success())
-}
-async fn firewall(port: u16) -> anyhow::Result<()> {
-    let port = port.to_string();
-    // Queue the new listener only after the firmware's cellular block is restored above ACCEPT.
-    if !iptables(&["-C", "INPUT", "-p", "tcp", "--dport", &port, "-j", "ACCEPT"]).await?
-        && !iptables(&[
-            "-I", "INPUT", "1", "-p", "tcp", "--dport", &port, "-j", "ACCEPT",
+async fn firewall(action: &str, port: u16) -> anyhow::Result<()> {
+    let mut command = tokio::process::Command::new("/bin/sh");
+    command
+        .args([
+            "-c",
+            r#". /usrdata/simpleadmin/web_port.sh || exit 1
+ if [ "$1" = install ]; then simpleadmin_open_web "$2"; else simpleadmin_firewall remove "$2"; fi"#,
+            "simpleadmin",
+            action,
+            &port.to_string(),
         ])
-        .await?
-    {
-        anyhow::bail!("cannot add HTTP accept rule");
-    }
-    for entry in std::fs::read_dir("/sys/class/net")? {
-        let name = entry?.file_name().to_string_lossy().into_owned();
-        if !name.starts_with("rmnet") {
-            continue;
-        }
-        if iptables(&[
-            "-C", "INPUT", "-i", &name, "-p", "tcp", "--dport", "80", "-j", "DROP",
-        ])
-        .await?
-        {
-            if iptables(&[
-                "-C", "INPUT", "-i", &name, "-p", "tcp", "--dport", &port, "-j", "DROP",
-            ])
-            .await?
-                && !iptables(&[
-                    "-D", "INPUT", "-i", &name, "-p", "tcp", "--dport", &port, "-j", "DROP",
-                ])
-                .await?
-            {
-                anyhow::bail!("cannot update cellular block");
-            }
-            if !iptables(&[
-                "-I", "INPUT", "1", "-i", &name, "-p", "tcp", "--dport", &port, "-j", "DROP",
-            ])
-            .await?
-            {
-                anyhow::bail!("cannot preserve cellular block");
-            }
-        }
-    }
+        .kill_on_drop(true);
+    let status = tokio::time::timeout(Duration::from_secs(10), command.status()).await??;
+    anyhow::ensure!(status.success(), "cannot update Web firewall");
     Ok(())
 }

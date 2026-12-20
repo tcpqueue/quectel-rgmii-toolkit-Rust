@@ -15,3 +15,4 @@ bash scripts/checksums.sh
 # The device assistant embeds development/, so it is built after the device files are final.
 cargo build --locked --release --target x86_64-pc-windows-gnu -p simpleadmin-installer
 install -m 755 target/x86_64-pc-windows-gnu/release/SimpleAdmin-Setup.exe SimpleAdmin-Setup.exe
+sha256sum SimpleAdmin-Setup.exe development/SHA256SUMS SHA256SUMS > target/setup-inputs.sha256

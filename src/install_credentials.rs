@@ -53,8 +53,11 @@ pub fn read(input: impl Read) -> Result<Credentials> {
     Ok(value)
 }
 
-pub fn run(check_only: bool) -> Result<()> {
+pub fn run(check_only: bool, require_web: bool) -> Result<()> {
     let value = read(std::io::stdin())?;
+    if require_web && value.web_username.is_none() {
+        bail!("Web credentials required for first installation");
+    }
     if check_only {
         return Ok(());
     }

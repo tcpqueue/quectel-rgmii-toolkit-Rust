@@ -48,7 +48,9 @@ fn post(uri: &str) -> axum::http::request::Builder {
 #[tokio::test]
 async fn launch_token_becomes_strict_cookie_and_other_hosts_are_refused() {
     let (app, _dir) = app();
-    let launch = axum::http::Request::get(format!("/?k={TOKEN}"))
+    let url = app.launch_url();
+    let path = url.split_once(HOST).unwrap().1;
+    let launch = axum::http::Request::get(path)
         .header("host", HOST)
         .body(Body::empty())
         .unwrap();
@@ -56,6 +58,12 @@ async fn launch_token_becomes_strict_cookie_and_other_hosts_are_refused() {
     assert_eq!(status, StatusCode::SEE_OTHER);
     let cookie = headers[header::SET_COOKIE].to_str().unwrap();
     assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+    assert!(!url.contains(TOKEN));
+    let replay = axum::http::Request::get(path)
+        .header("host", HOST)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, replay).await.0, StatusCode::FORBIDDEN);
     let wrong = axum::http::Request::get("/?k=wrong")
         .header("host", HOST)
         .body(Body::empty())
@@ -320,4 +328,31 @@ async fn window_summary_tracks_the_page() {
         (None, false),
         "a closed page is reported at once"
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cancelled_scan_releases_flag_when_adb_finishes() {
+    use std::{os::unix::fs::PermissionsExt, sync::atomic::Ordering};
+    let (app, dir) = app();
+    let file = dir.path().join("missing-adb");
+    std::fs::write(&file, "#!/bin/sh\nsleep 0.15\nexit 0\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(20),
+            refresh_devices(State(app.clone()))
+        )
+        .await
+        .is_err()
+    );
+    assert!(app.scanning.load(Ordering::SeqCst));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while app.scanning.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(app.lock().devices_scanned);
 }

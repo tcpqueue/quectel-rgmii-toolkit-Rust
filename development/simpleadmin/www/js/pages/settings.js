@@ -67,7 +67,7 @@ function simpleSettings() {
         otaSaving: false,
         otaSaveMessage: "",
         otaPollTimer: null,
-        otaRestartFrom: "",
+        otaRestartFrom: "", otaDeadline: 0, watchdogBound: false,
 
         t(key) {
           return SimpleAdmin.Lang ? SimpleAdmin.Lang.t(key) : key;
@@ -317,8 +317,9 @@ function simpleSettings() {
           return true;
         },
 
-        rebootDevice() {
-          SimpleAdmin.Api.settingsData({ action: 'reboot' });
+        async rebootDevice() {
+          try { await SimpleAdmin.Api.settingsData({ action: 'reboot' }); }
+          catch (e) { alert(e.message); return; }
           this.startRebootCountdown(40);
         },
 
@@ -354,8 +355,9 @@ function simpleSettings() {
           this.startRebootCountdown(40);
         },
 
-        resetATCommands() {
-          SimpleAdmin.Api.settingsData({ action: 'reset_at' });
+        async resetATCommands() {
+          try { await SimpleAdmin.Api.settingsData({ action: 'reset_at' }); }
+          catch (e) { alert(e.message); return; }
           this.atCommandResponse = "";
           this.showRebootModal();
         },
@@ -677,7 +679,8 @@ function simpleSettings() {
           if (!window.confirm('将下载并安装新版本，安装期间管理页面会断开约一分钟。继续吗？')) return;
           this.otaMessage = '';
           this.otaFailed = false;
-          this.otaRestartFrom = this.ota.current;
+          this.otaDeadline = 0;
+            this.otaRestartFrom = this.ota.current;
           try {
             this.otaApply(await this.otaRequest('/api/ota/install', {}));
             this.otaPoll();
@@ -690,12 +693,24 @@ function simpleSettings() {
         // Plain HTTP polling: the WebSocket goes away while the installer restarts the service.
         otaPoll() {
           clearTimeout(this.otaPollTimer);
+          if (!this.otaDeadline) this.otaDeadline = Date.now() + 20 * 60 * 1000;
+          if (Date.now() >= this.otaDeadline) {
+            this.otaDeadline = 0;
+            this.otaRestartFrom = '';
+            this.otaFailed = true;
+            this.otaMessage = this.t('请求超时');
+            return;
+          }
           this.otaPollTimer = setTimeout(async () => {
             let data = null;
             try {
-              const response = await fetch('/api/ota', { cache: 'no-store', credentials: 'same-origin' });
+              const controller = new AbortController();
+              const deadline = setTimeout(() => controller.abort(), 8000);
+              try {
+              const response = await fetch('/api/ota', { cache: 'no-store', credentials: 'same-origin', signal:controller.signal });
               if (response.status === 401) { window.location.replace('/login.html'); return; }
               if (response.ok) data = await response.json();
+              } finally { clearTimeout(deadline); }
             } catch (_) {
               // The service is restarting.
             }
@@ -715,8 +730,17 @@ function simpleSettings() {
             }
             this.otaApply(data);
             if (data.phase !== 'idle') { this.otaPoll(); return; }
-            if (data.error) { this.otaRestartFrom = ''; return; }
+            if (data.error || !this.otaRestartFrom || data.last_result?.ok === false) {
+              this.otaDeadline = 0;
+              this.otaRestartFrom = '';
+              if (data.last_result?.ok === false) {
+                this.otaFailed = true;
+                this.otaMessage = this.t('上次在线更新失败');
+              }
+              return;
+            }
             if (data.mock) {
+              this.otaDeadline = 0;
               this.otaRestartFrom = '';
               this.otaFailed = false;
               this.otaMessage = this.t('预览模式：安装包已校验并解包，未执行安装');
@@ -844,6 +868,8 @@ function simpleSettings() {
           this.fetchTTL();  // 获取 TTL 状态
           this.otaRefresh();
           this.watchdogLoad();
+          if (this.watchdogBound) return;
+          this.watchdogBound = true;
           // Pages mount once; reload the watchdog state on every return to this page.
           window.addEventListener('simpleadmin:page-changed', (event) => {
             if (event.detail && event.detail.page === 'settings') this.watchdogLoad();

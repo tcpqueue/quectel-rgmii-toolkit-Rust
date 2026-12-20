@@ -290,6 +290,7 @@ impl Watchdog {
         let this = self.clone();
         tokio::spawn(async move {
             let mut changes = this.settings.subscribe();
+            let mut retry_after: Option<(Instant, Instant)> = None;
             loop {
                 let settings = *changes.borrow_and_update();
                 let tick = this.timing.tick;
@@ -343,13 +344,24 @@ impl Watchdog {
                         let Some((since, _, _)) = outage else {
                             continue;
                         };
-                        this.recover(&at, &monitor, &events, &changes, since).await;
-                        let mut r = this.runtime.lock().unwrap();
-                        r.cooldown_until = Some(
-                            Instant::now() + this.timing.cooldown_unit * settings.cooldown_minutes,
-                        );
-                        r.phase = "cooldown";
-                        r.step = None;
+                        if retry_after
+                            .is_some_and(|(start, until)| start == since && Instant::now() < until)
+                        {
+                            this.set_phase("outage", None, since.elapsed().as_millis() as u64);
+                        } else if this.recover(&at, &monitor, &events, &changes, since).await {
+                            retry_after = None;
+                            let mut r = this.runtime.lock().unwrap();
+                            r.cooldown_until = Some(
+                                Instant::now()
+                                    + this.timing.cooldown_unit * settings.cooldown_minutes,
+                            );
+                            r.phase = "cooldown";
+                            r.step = None;
+                        } else {
+                            // A skipped check is not a radio action. Back off only for this outage.
+                            retry_after = Some((since, Instant::now() + this.timing.tick * 6));
+                            this.set_phase("outage", None, since.elapsed().as_millis() as u64);
+                        }
                     }
                 }
                 tokio::select! {
@@ -386,7 +398,8 @@ impl Watchdog {
         events: &Events,
         changes: &tokio::sync::watch::Receiver<Settings>,
         since: Instant,
-    ) {
+    ) -> bool {
+        let mut attempted = false;
         let settings = *changes.borrow();
         let generation = monitor.probe_generation();
         let current = || {
@@ -398,7 +411,7 @@ impl Watchdog {
         let mut started = false;
         for step in settings.steps() {
             if !current() {
-                return;
+                return attempted;
             }
             // The lock snapshot and its restoration must not race a UI change.
             let radio_guard = if step == Step::Radio {
@@ -407,7 +420,7 @@ impl Watchdog {
                 None
             };
             if !current() {
-                return;
+                return attempted;
             }
             // Check the actual session before acting. Unknown and local errors are
             // never evidence for changing a SIM or restarting a working session.
@@ -417,13 +430,13 @@ impl Watchdog {
                 .and_then(Result::ok)
                 .unwrap_or_default();
             if !current() {
-                return;
+                return attempted;
             }
             let Some(echo_timeout) = Self::confirm_failure(monitor, since).await else {
-                return;
+                return attempted;
             };
             if !current() {
-                return;
+                return attempted;
             }
             let down = crate::cell_lock::session_down(&session);
             let allow_soft = echo_timeout
@@ -431,7 +444,7 @@ impl Watchdog {
                 && matches!(step, Step::Reregister | Step::Radio);
             if !down && !allow_soft {
                 events.push("watchdog_unconfirmed", "warn", json!({"step":step.name()}));
-                return;
+                return attempted;
             }
             if !started {
                 events.push(
@@ -451,8 +464,14 @@ impl Watchdog {
             };
             let mut original_slot = None;
             let (wait, result) = match step {
-                Step::Reregister => (self.timing.reregister, self.reregister(at).await),
-                Step::Radio => (self.timing.radio, self.radio_if(at, events, current).await),
+                Step::Reregister => {
+                    attempted = true;
+                    (self.timing.reregister, self.reregister(at).await)
+                }
+                Step::Radio => (
+                    self.timing.radio,
+                    self.radio_if(at, events, current, &mut attempted).await,
+                ),
                 Step::SimSwitch => {
                     let result = async {
                         let original = Self::slot(at).await?;
@@ -460,6 +479,7 @@ impl Watchdog {
                             bail!("recovery cancelled")
                         }
                         original_slot = Some(original);
+                        attempted = true;
                         Self::set_slot(at, 3 - original).await
                     }
                     .await;
@@ -472,7 +492,7 @@ impl Watchdog {
                     };
                     if blocked {
                         failed("restart accounting unavailable".into());
-                        return;
+                        return attempted;
                     }
                     if reboots >= settings.max_reboots {
                         events.push(
@@ -484,17 +504,18 @@ impl Watchdog {
                     }
                     if let Err(e) = self.set_reboots(reboots + 1, events.outage_since()).await {
                         failed(e.to_string());
-                        return;
+                        return attempted;
                     }
                     if !current() {
                         let _ = self.set_reboots(reboots, old_since).await;
-                        return;
+                        return attempted;
                     }
                     events.push(
                         "watchdog_step",
                         "bad",
                         json!({"tier":step.tier(),"step":step.name(),"count":reboots+1}),
                     );
+                    attempted = true;
                     match at.run("AT+CFUN=1,1").await {
                         Ok(raw)
                             if raw
@@ -512,7 +533,7 @@ impl Watchdog {
                     }
                     // A missing answer may mean the module already restarted.
                     // Keep the reserved count unless rejection was explicit.
-                    return;
+                    return attempted;
                 }
             };
             at.invalidate().await;
@@ -554,7 +575,7 @@ impl Watchdog {
                     "info",
                     json!({"tier":step.tier(),"step":step.name()}),
                 );
-                return;
+                return attempted;
             }
             if let Some(original) = original_slot {
                 // A rejected or ambiguous switch must not toggle the current slot again.
@@ -563,19 +584,20 @@ impl Watchdog {
                     Ok(false) => {}
                     Err(e) => {
                         failed(e.to_string());
-                        return;
+                        return attempted;
                     }
                 }
                 at.invalidate().await;
                 tokio::time::sleep(self.timing.pause).await;
             }
             if !current() {
-                return;
+                return attempted;
             }
         }
         if current() {
             events.push("watchdog_gave_up", "bad", json!({}));
         }
+        attempted
     }
     async fn reregister(&self, at: &At) -> Result<()> {
         ok(at.run("AT+COPS=2").await?)?;
@@ -586,9 +608,15 @@ impl Watchdog {
     /// dropped; any that disappeared are sent again with the values read before.
     #[cfg(test)]
     async fn radio(&self, at: &At, events: &Events) -> Result<()> {
-        self.radio_if(at, events, || true).await
+        self.radio_if(at, events, || true, &mut false).await
     }
-    async fn radio_if(&self, at: &At, events: &Events, current: impl Fn() -> bool) -> Result<()> {
+    async fn radio_if(
+        &self,
+        at: &At,
+        events: &Events,
+        current: impl Fn() -> bool,
+        attempted: &mut bool,
+    ) -> Result<()> {
         const QUERY: &str = "AT+QNWLOCK=\"common/4g\";+QNWLOCK=\"common/5g\"";
         let before_raw = at.run(QUERY).await.unwrap_or_default();
         let before = parser::cell_locks(&before_raw);
@@ -598,6 +626,7 @@ impl Watchdog {
         if !current() {
             bail!("recovery cancelled")
         }
+        *attempted = true;
         ok(at.run("AT+CFUN=0").await?)?;
         tokio::time::sleep(self.timing.pause + self.timing.pause).await;
         // The radio is off now; giving up after one failed answer would leave it off.
@@ -823,6 +852,51 @@ mod recovery_regressions {
         (dir, w, m, events, at, since)
     }
     #[tokio::test]
+    async fn unconfirmed_outage_skips_long_cooldown() {
+        let (_dir, w, m, e, at, _) = fixture(Settings {
+            enabled: true,
+            outage_seconds: 30,
+            ..Default::default()
+        })
+        .await;
+        at.overrides
+            .lock()
+            .unwrap()
+            .insert(r#"AT+QMAP="WWAN""#.into(), "ERROR".into());
+        w.start(at.clone(), m, e.clone());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while e.snapshot()["events"][0]["kind"] != "watchdog_unconfirmed" {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(w.snapshot()["cooldown_seconds"].is_null());
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(at.trace.lock().unwrap().len(), 1);
+    }
+    #[tokio::test]
+    async fn fresh_echo_timeout_with_active_session_allows_soft_recovery() {
+        let (_dir, w, m, e, at, since) = fixture(Settings {
+            enabled: true,
+            reregister: true,
+            radio: false,
+            ..Default::default()
+        })
+        .await;
+        let active = "+QMAP: \"WWAN\",1,1,\"IPV4\",\"10.0.0.1\"\r\nOK\r\n";
+        assert!(crate::cell_lock::dialed(active));
+        at.overrides
+            .lock()
+            .unwrap()
+            .insert(r#"AT+QMAP="WWAN""#.into(), active.into());
+        assert!(w.recover(&at, &m, &e, &w.settings.subscribe(), since).await);
+        assert_eq!(
+            at.trace.lock().unwrap().as_slice(),
+            [r#"AT+QMAP="WWAN""#, "AT+COPS=2", "AT+COPS=0"]
+        );
+    }
+    #[tokio::test]
     async fn stale_or_active_session_cannot_trigger_destructive_steps() {
         let (_dir, w, m, e, at, since) = fixture(Settings {
             enabled: true,
@@ -833,7 +907,11 @@ mod recovery_regressions {
             ..Default::default()
         })
         .await;
-        for response in ["ERROR", "OK", r#"+QMAP: "WWAN",1,1,"IPV4","10.0.0.1""#] {
+        for response in [
+            "ERROR",
+            "OK",
+            "+QMAP: \"WWAN\",1,1,\"IPV4\",\"10.0.0.1\"\r\nOK\r\n",
+        ] {
             at.overrides
                 .lock()
                 .unwrap()

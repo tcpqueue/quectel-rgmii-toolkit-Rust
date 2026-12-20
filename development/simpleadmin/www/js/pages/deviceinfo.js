@@ -41,7 +41,8 @@ function fetchDeviceInfo() {
           },
 
           isDeviceInfoPageActive() {
-            if (!window.SimpleAdminSpaMode) return true;
+            if (document.hidden) return false;
+          if (!window.SimpleAdminSpaMode) return true;
             const section = document.querySelector('.sa-page[data-page="deviceinfo"]');
             return !!(section && section.classList.contains('active'));
           },
@@ -117,6 +118,10 @@ function fetchDeviceInfo() {
           init() {
             if (this._didInitialFetch) return;
             this._didInitialFetch = true;
+          document.addEventListener('visibilitychange', () => {
+            if (this.isDeviceInfoPageActive()) this.startDeviceInfoRefresh();
+            else this.stopDeviceInfoRefresh();
+          });
             clearTimeout(this._deviceInfoRetryTimer);
             this._pageChangeHandler = (event) => {
               if (event && event.detail && event.detail.page === 'deviceinfo') {

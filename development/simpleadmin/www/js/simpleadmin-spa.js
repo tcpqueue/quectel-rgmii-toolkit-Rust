@@ -33,6 +33,7 @@
   const groupDefaults = { overview: 'dashboard', network: 'bands', message: 'sms', system: 'system' };
   const lastView = {};
   const mountedPages = new Set();
+  let consoleExpiry;
   let currentPage = '';
   let currentView = '';
   const revealTimers = new WeakMap();
@@ -316,6 +317,17 @@
     beginPageSwitch();
     setActiveSection(id, view);
     setActiveLink(viewId);
+    const consoleFrame = document.querySelector('#consoleFrame');
+    clearTimeout(consoleExpiry);
+    function releaseConsole() {
+      if (!consoleFrame) return;
+      consoleFrame.removeAttribute('src');
+      delete consoleFrame.dataset.closed;
+      mountedPages.delete('console');
+    }
+    if (id === 'console' && consoleFrame?.dataset.closed) releaseConsole();
+    // Preserve the shell across a quick reference to another page.
+    if (id !== 'console' && mountedPages.has('console')) consoleExpiry = setTimeout(releaseConsole, 60000);
     mountPage(id);
     applyTitle(viewId);
     closeMobileSidebar();

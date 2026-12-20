@@ -143,15 +143,15 @@
         </div>
         <div class="row sub" data-reveal="change-web" hidden>
           <label for="web-password">密码</label>
-          <input id="web-password" class="trail" type="password" maxlength="128" value="admin" autocomplete="new-password">
+          <input id="web-password" class="trail" type="password" maxlength="128" autocomplete="new-password">
         </div>
         <label class="row toggle-row"><span>设置系统 root 密码</span><input type="checkbox" class="switch" id="change-root"></label>
         <div class="row sub" data-reveal="change-root" hidden>
           <label for="root-password">密码</label>
-          <input id="root-password" class="trail" type="password" maxlength="128" value="admin" autocomplete="new-password">
+          <input id="root-password" class="trail" type="password" maxlength="128" autocomplete="new-password">
         </div>
       </div>
-      <p class="list-footer">关闭的选项：首次安装使用默认值（端口 80，账号和密码均为 admin），升级保留原值。密码只经 USB 传给模块，不写入日志。</p>
+      <p class="list-footer">首次安装请勾选设置 Web 账号和密码。默认端口 80。未勾选的密码保持原值，包括系统 root 密码。密码只经 USB 传给模块，不写入日志。</p>
 
       <div class="run-card" id="verify">
         <div class="run-head">

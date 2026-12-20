@@ -3,7 +3,7 @@
 //! `development/` tree the Windows assistant uploads. The module checks the signature with a
 //! built-in public key (plus an optional key for a custom source), so a GitHub proxy or mirror
 //! can neither change the package nor offer an older release. The verified tree is unpacked to
-//! `/tmp/development` and installed by the regular install script in a separate systemd unit,
+//! `/tmp/simpleadmin-ota/development` and installed by the regular install script in a separate systemd unit,
 //! because the script restarts this service.
 use crate::persistence::Store;
 use anyhow::{Context, Result, bail, ensure};
@@ -374,6 +374,27 @@ fn check_space(_: &Path, _: u64) -> Result<()> {
 }
 
 /// Shell script that installs the unpacked tree and records the outcome for the next process.
+pub const WORKSPACE: &str = "/tmp/simpleadmin-ota";
+
+fn check_workspace(root: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+        if let Err(e) = std::fs::DirBuilder::new().mode(0o700).create(root)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(e.into());
+        }
+        let m = root.symlink_metadata()?;
+        anyhow::ensure!(
+            m.is_dir() && m.uid() == unsafe { libc::geteuid() } && m.mode() & 0o077 == 0,
+            "unsafe OTA workspace"
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = root;
+    Ok(())
+}
 pub fn runner(work: &Path, version: &str) -> Result<String> {
     let work = work.to_str().context("invalid work directory")?;
     ensure!(
@@ -401,7 +422,15 @@ mv -f "$result.tmp" "$result"
     ))
 }
 fn read_result(work: &Path) -> Option<Value> {
-    let raw = std::fs::read_to_string(work.join(RESULT)).ok()?;
+    if work == Path::new(WORKSPACE) {
+        check_workspace(work).ok()?;
+    }
+    let path = work.join(RESULT);
+    let meta = path.symlink_metadata().ok()?;
+    if !meta.is_file() || meta.len() > 65536 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
     let field = |key: &str| {
         raw.lines()
             .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
@@ -727,6 +756,9 @@ impl Ota {
         Ok(self.snapshot())
     }
     async fn install_locked(&self) -> Result<()> {
+        if !self.mock {
+            check_workspace(&self.work)?;
+        }
         // Fetch a fresh manifest: the one shown on the page may come from another source.
         let manifest = self.check_locked().await?;
         let current = env!("CARGO_PKG_VERSION");
@@ -770,7 +802,9 @@ impl Ota {
             unpack(package, &work, size)?;
             let _ = std::fs::remove_file(work.join(RESULT));
             let script = work.join(RUNNER);
-            std::fs::write(&script, runner(&work, &version)?)?;
+            let mut out = tempfile::NamedTempFile::new_in(&work)?;
+            std::io::Write::write_all(&mut out, runner(&work, &version)?.as_bytes())?;
+            out.persist(&script)?;
             if mock {
                 // Previews unpack and check the package but never run the device installer.
                 std::fs::write(
@@ -864,7 +898,7 @@ fn launch(script: &Path) -> Result<()> {
     let unit_installed = ["/lib/systemd/system", "/etc/systemd/system"]
         .iter()
         .any(|dir| Path::new(dir).join(UNIT).is_file());
-    if systemd && unit_installed && script == Path::new("/tmp").join(RUNNER) {
+    if systemd && unit_installed && script == Path::new("/tmp/simpleadmin-ota").join(RUNNER) {
         let _ = quiet(Command::new("systemctl").args(["reset-failed", UNIT]));
         if quiet(Command::new("systemctl").args(["start", "--no-block", UNIT])) {
             return Ok(());
@@ -914,3 +948,23 @@ fn launch(_: &Path) -> Result<()> {
 #[cfg(test)]
 #[path = "../tests/ota/mod.rs"]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod workspace_tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn ota_directory_must_be_private_and_result_a_regular_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        check_workspace(&work).unwrap();
+        let alias = dir.path().join("alias");
+        symlink(&work, &alias).unwrap();
+        assert!(check_workspace(&alias).is_err());
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(check_workspace(&work).is_err());
+        symlink(&alias, work.join(RESULT)).unwrap();
+        assert!(read_result(&work).is_none());
+    }
+}

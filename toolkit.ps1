@@ -137,7 +137,8 @@ function WriteInstallCredentials([string]$Json) {
     if ($serial -match '["\r\n]') { throw 'ADB 设备序列号格式无效。' }
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = $adb
-    $info.Arguments = '-s "' + $serial + '" exec-in sh -c "umask 077; cat > /tmp/development/install-credentials.json"'
+    $quotedSerial = $serial -replace '(\\+)$', '$1$1'
+    $info.Arguments = '-s "' + $quotedSerial + '" exec-in sh -c "umask 077; set -C; cat > /tmp/development/install-credentials.json"'
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardInput = $true
@@ -278,6 +279,7 @@ try {
         $stagingStarted = $true
         RequireAdb @('shell', 'rm -rf /tmp/development; rm -f /tmp/simpleadmin-install-result.env')
         RequireAdb @('push', $development, '/tmp/development')
+        RequireAdb @('shell', 'test ! -L /tmp/development && test $(stat -c %u /tmp/development) = 0 && chmod 700 /tmp/development')
         if ($credentialJson) { WriteInstallCredentials $credentialJson }
         Event 'stage' 'install'
         $installCommand = 'bash /tmp/development/install_simpleadmin_rust.sh'
@@ -302,6 +304,9 @@ try {
     Event 'error' ($_.Exception.Message -replace '[\r\n]+', ' ')
     Event 'failure' 'operation'
     if ($deviceChecked -and $serial -and -not $DiagnoseOnly -and -not $OpenWebOnly) {
+        if ($stagingStarted) {
+            try { $null = AdbCommand @('shell', 'rm -f /tmp/development/install-credentials.json') -Quiet } catch {}
+        }
         try { Diagnose } catch { Log "Diagnostics incomplete: $($_.Exception.Message)" }
     }
 } finally {

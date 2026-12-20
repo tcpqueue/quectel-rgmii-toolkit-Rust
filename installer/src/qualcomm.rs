@@ -453,7 +453,7 @@ pub fn apply_adb(link: &mut dyn AtLink, previewed: &UsbProfile, cancel: &Cancel)
     Ok(true)
 }
 static BLOCKED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)^AT\+(?:CMGS|CMSS|CMGW|CMGD|CMGC|QCMGS|QCMGD|QADBKEY)\b").unwrap()
+    Regex::new(r"(?i)\+(?:CMGS|CMSS|CMGW|CMGD|CMGC|QCMGS|QCMGD|QADBKEY)\b").unwrap()
 });
 pub fn parse_custom(text: &str) -> Result<Vec<String>> {
     let commands: Vec<String> = text
@@ -467,7 +467,11 @@ pub fn parse_custom(text: &str) -> Result<Vec<String>> {
     }
     for command in &commands {
         validate_command(command)?;
-        if BLOCKED.is_match(command) {
+        let compact: String = command
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if BLOCKED.is_match(&compact) {
             bail!(
                 "此工具不提供短信发送/删除或 ADB 密钥操作，开启 ADB 请使用“连接模块”中的“开启 ADB”。"
             )
@@ -718,6 +722,8 @@ mod tests {
             "AT+CMGW",
             "AT+CMGC",
             "AT+QCMGS",
+            "AT + CMGD=1",
+            "at + qadbkey?",
         ] {
             assert!(parse_custom(command).is_err(), "{command}");
         }

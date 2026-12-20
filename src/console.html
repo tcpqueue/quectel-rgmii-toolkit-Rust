@@ -173,6 +173,7 @@ body{display:flex;flex-direction:column;min-height:0}
         i=esc+2;
       }
     }
+    if(ansiCarry.length>4096) { ansiCarry=''; resetAnsi(); }
     pruneTerm();
     scrollBottom();
   }
@@ -180,14 +181,21 @@ body{display:flex;flex-direction:column;min-height:0}
     if(ws.readyState===WebSocket.OPEN) ws.send(encoder.encode(text));
   }
   ws.onopen=function(){ setState('connected'); term.focus(); };
-  ws.onclose=function(){ setState('closed'); appendText('\n[console closed]\n'); };
+  ws.onclose=function(){ if(window.frameElement) window.frameElement.dataset.closed='1'; setState('closed'); appendText('\n[console closed]\n'); };
   ws.onerror=function(){ setState('error'); };
+  var batch='', paint=0;
+  function flushOutput(){
+    paint=0;
+    if(batch){var text=batch;batch='';appendText(text);}
+  }
   ws.onmessage=function(ev){
-    if(ev.data instanceof ArrayBuffer){ appendText(decoder.decode(ev.data,{stream:true})); }
-    else { appendText(String(ev.data)); }
+    batch+=ev.data instanceof ArrayBuffer ? decoder.decode(ev.data,{stream:true}) : String(ev.data);
+    if(batch.length>200000) batch=batch.slice(-120000);
+    if(!paint) paint=requestAnimationFrame(flushOutput);
   };
-
-  document.addEventListener('keydown',function(e){
+  window.addEventListener('pagehide',function(){ws.close();});
+    document.addEventListener('keydown',function(e){
+    if(e.metaKey || e.altKey || e.isComposing || e.defaultPrevented) return;
     if(document.activeElement!==term) term.focus();
     var v=null;
     if(e.ctrlKey){

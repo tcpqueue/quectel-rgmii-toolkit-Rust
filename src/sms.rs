@@ -298,7 +298,13 @@ fn deliver(raw: &str, index: i64) -> Option<(Value, String)> {
     let dcs = take(&bytes, &mut pos, 2)?[1];
     let date = timestamp(take(&bytes, &mut pos, 7)?);
     let udl = take(&bytes, &mut pos, 1)?[0] as usize;
-    let octets = if dcs & 12 == 0 {
+    let alphabet = match dcs >> 4 {
+        0xc | 0xd => 0,
+        0xe => 8,
+        0xf => dcs & 4,
+        _ => dcs & 12,
+    };
+    let octets = if alphabet == 0 {
         (udl * 7).div_ceil(8)
     } else {
         udl
@@ -329,7 +335,7 @@ fn deliver(raw: &str, index: i64) -> Option<(Value, String)> {
         }
     }
     let content = &user[start..];
-    let body = match dcs & 12 {
+    let body = match alphabet {
         8 => {
             let units: Vec<_> = content
                 .as_chunks::<2>()
@@ -359,9 +365,6 @@ fn newlines(raw: &str) -> String {
         value = value.replace(c, "\n")
     }
     value
-        .replace("\\r\\n", "\n")
-        .replace("\\n", "\n")
-        .replace("\\r", "\n")
 }
 // Forward only received messages; keep UDH fragments separate until all parts arrive.
 pub fn received(raw: &str) -> Vec<Value> {
@@ -517,14 +520,19 @@ pub fn list(raw: &str) -> Value {
             entries.push(v);
             continue;
         }
+        // CMGL text mode has no encoding indicator. Preserve literal text.
         let compact = body.join("");
-        let decoded = decode_ucs2(&compact);
-        let body = if decoded != compact {
-            decoded
+        // Legacy modem responses can be entire UCS-2 messages. Never reinterpret short codes.
+        let body = if compact.len() >= 16
+            && compact.bytes().any(|b| b.is_ascii_alphabetic())
+            && compact.bytes().all(|b| b.is_ascii_hexdigit())
+            && (compact.contains("00") || compact.len() >= 64)
+        {
+            decode_ucs2(&compact)
         } else {
             body.join("\n")
         };
-        entries.push(json!({"sender":p.get(2).map(|v|decode_ucs2(v)).unwrap_or_default(),"date":p.get(4).or(p.get(3)).cloned().unwrap_or_default(),"text":body,"indices":[index]}));
+        entries.push(json!({"sender":p.get(2).cloned().unwrap_or_default(),"date":p.get(4).or(p.get(3)).cloned().unwrap_or_default(),"text":body,"indices":[index]}));
     }
     let mut messages = Vec::new();
     let mut groups: HashMap<String, Vec<Value>> = HashMap::new();
@@ -707,5 +715,15 @@ mod tests {
             let raw = "00".repeat(n);
             let _ = deliver(&raw, 1);
         }
+    }
+}
+
+#[test]
+fn preserve_numeric_and_literal_text_messages() {
+    for content in ["1234", r"abc\nxyz"] {
+        let raw = format!(
+            "+CMGL: 1,\"REC READ\",\"1000\",,\"26/09/08,12:00:00+32\"\r\n{content}\r\nOK\r\n"
+        );
+        assert_eq!(list(&raw)["messages"][0]["text"], content);
     }
 }

@@ -6,10 +6,17 @@ runtime_kind() {
     [ -n "$runtime_exe" ] || return 1
     case "$runtime_exe" in
         /usrdata/simpleadmin/simpleadmin-httpd|'/usrdata/simpleadmin/simpleadmin-httpd (deleted)') echo server ;;
-        */cat|*/socat|*/socat-armel-static)
+        */busybox|*/cat|*/socat|*/socat-armel-static)
             runtime_args="$(tr '\000' '\n' < "/proc/$1/cmdline" 2>/dev/null)" || return 1
             case "$runtime_exe" in
-                */cat) printf '%s\n' "$runtime_args" | grep -qx '/dev/ttyIN' || return 1 ;;
+                */busybox|*/cat)
+                    applet="$(printf '%s\n' "$runtime_args" | sed -n '1p')"
+                    case "${applet##*/}" in
+                        cat) ;;
+                        busybox) [ "$(printf '%s\n' "$runtime_args" | sed -n '2p')" = cat ] || return 1 ;;
+                        *) return 1 ;;
+                    esac
+                    printf '%s\n' "$runtime_args" | grep -qx '/dev/ttyIN' || return 1 ;;
                 *) printf '%s\n' "$runtime_args" | grep -Eq '^([^ ]*,)?link=/dev/tty(IN|OUT)(,|$)' || return 1 ;;
             esac
             echo bridge ;;

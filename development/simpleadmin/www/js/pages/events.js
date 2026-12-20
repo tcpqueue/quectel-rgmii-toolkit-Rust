@@ -63,6 +63,7 @@
     if (!element || element.dataset.mounted) return;
     element.dataset.mounted = '1';
     let timer = null;
+    let inFlight = false;
     const active = () => !document.hidden && !!document.querySelector('#page-events.active');
     const app = global.Vue.createApp({
       data: () => ({ events: [], loaded: false, error: '', expanded: false, language: 0 }),
@@ -75,7 +76,9 @@
         t(zh, en) { this.language; return english() ? en : zh; },
         async refresh() {
           clearTimeout(timer);
+          if (inFlight) return;
           if (!active()) return;
+          inFlight = true;
           try {
             const data = await global.SimpleAdmin.Api.networkData({ action: 'events' });
             this.events = Array.isArray(data.events) ? data.events : [];
@@ -83,6 +86,7 @@
           } catch (error) {
             this.error = this.t('无法读取网络事件', 'Cannot read network events');
           } finally {
+            inFlight = false;
             this.loaded = true;
             if (active()) timer = setTimeout(() => this.refresh(), 10000);
           }

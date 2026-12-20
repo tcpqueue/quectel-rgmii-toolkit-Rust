@@ -182,15 +182,15 @@ impl Icmpv6Packet {
                 Ok(packet)
             }
             _ => {
-                // ipv6 header(40) + icmpv6 echo header(4)
-                if icmpv6_payload.len() < 48 {
+                // ICMPv6 error fields (4), quoted IPv6 header (40), echo prefix (4)
+                if icmpv6_payload.len() < 52 {
                     return Err(SurgeError::from(MalformedPacketError::PayloadTooShort {
                         got: icmpv6_payload.len(),
-                        want: 48,
+                        want: 52,
                     }));
                 }
-                let identifier = u16::from_be_bytes(icmpv6_payload[44..46].try_into().unwrap());
-                let sequence = u16::from_be_bytes(icmpv6_payload[46..48].try_into().unwrap());
+                let identifier = u16::from_be_bytes(icmpv6_payload[48..50].try_into().unwrap());
+                let sequence = u16::from_be_bytes(icmpv6_payload[50..52].try_into().unwrap());
                 let mut packet = Icmpv6Packet::default();
                 packet
                     .source(destination)

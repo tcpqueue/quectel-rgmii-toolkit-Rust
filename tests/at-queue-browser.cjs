@@ -92,7 +92,7 @@ async function freePort() {
     const box = page.locator('#atOutputBox');
     const height = () => box.evaluate(el => el.offsetHeight);
     assert.equal(await box.evaluate(el => getComputedStyle(el).resize), 'vertical', 'the box can be dragged');
-    await page.locator('#atCommandInput').fill('AT+QSIMSTAT?;+CSQ;+QTEMP;+QUIMSLOT?;+QSPN;+QMAP="WWAN";+QENG="servingcell";+QCAINFO;+QGDNRCNT?;+QGDCNT?;+CGCONTRDP=1;+QRSRP');
+    await page.locator('#atCommandInput').fill('AT+QSIMSTAT?;+CSQ;+QTEMP;+QUIMSLOT?;+QSPN;+QMAP="WWAN";+QENG="servingcell";+QCAINFO;+QGDNRCNT?;+CGCONTRDP=1;+QRSRP');
     await page.locator('#atCommandInput').press('Enter');
     await page.waitForFunction(() => document.querySelector('#atOutputBox').value.includes('+QCAINFO'));
     await page.waitForTimeout(200);

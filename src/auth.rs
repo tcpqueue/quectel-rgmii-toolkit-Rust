@@ -122,14 +122,22 @@ pub fn read(path: &Path) -> Result<(String, String)> {
         .find(|l| !l.is_empty() && !l.starts_with('#'))
         .context("empty auth file")?;
     let (user, pass) = line.split_once(':').context("invalid auth file")?;
-    if user.is_empty() {
-        bail!("empty username")
+    if user.is_empty() || pass.is_empty() {
+        bail!("empty Web username or password")
     }
     Ok((user.into(), pass.into()))
 }
 impl Auth {
-    pub fn new(path: PathBuf, store: &Store) -> Result<Self> {
-        if !path.exists() || std::fs::metadata(&path)?.len() == 0 {
+    pub fn new(path: PathBuf, store: &Store, mock: bool) -> Result<Self> {
+        if !mock {
+            let meta = path
+                .symlink_metadata()
+                .context("missing installed Web credentials")?;
+            anyhow::ensure!(
+                meta.is_file() && meta.len() > 0,
+                "invalid Web credential file"
+            );
+        } else if !path.exists() || std::fs::metadata(&path)?.len() == 0 {
             store.write(&path, record("admin", "admin")?.as_bytes(), 0o600)?
         }
         let (user, password) = read(&path)?;
@@ -338,7 +346,7 @@ mod tests {
     #[test]
     fn revoked_sessions_notify_sockets() {
         let dir = tempfile::tempdir().unwrap();
-        let auth = Auth::new(dir.path().join("auth"), &Store::new(true)).unwrap();
+        let auth = Auth::new(dir.path().join("auth"), &Store::new(true), true).unwrap();
         let token = auth.create();
         let receiver = auth.watch(&token).unwrap();
         assert!(auth.valid(&token, false));
@@ -347,11 +355,24 @@ mod tests {
         assert!(!auth.valid(&token, false));
     }
     #[test]
+    fn real_service_cannot_bootstrap_a_default_or_empty_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("custom.auth");
+        let store = Store::new(true);
+        assert!(Auth::new(path.clone(), &store, false).is_err());
+        assert!(!path.exists());
+        for bad in ["", "owner:\n"] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(Auth::new(path.clone(), &store, false).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), bad);
+        }
+    }
+    #[test]
     fn plaintext_auth_files_are_upgraded_to_hashes() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("auth");
         std::fs::write(&path, "owner:legacy:secret\n").unwrap();
-        Auth::new(path.clone(), &Store::new(true)).unwrap();
+        Auth::new(path.clone(), &Store::new(true), false).unwrap();
         let (user, stored) = read(&path).unwrap();
         assert_eq!(user, "owner");
         assert!(stored.starts_with("$6$"));

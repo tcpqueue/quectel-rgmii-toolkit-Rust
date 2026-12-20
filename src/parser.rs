@@ -54,8 +54,21 @@ pub fn cme_error(line: &str, code: u32) -> bool {
         .is_some_and(|v| v.trim().parse() == Ok(code))
 }
 pub fn ok(s: &str) -> bool {
-    let up = s.to_ascii_uppercase();
-    up.contains("OK") && !up.contains("ERROR")
+    let mut success = false;
+    for line in s.lines().map(str::trim) {
+        if line.eq_ignore_ascii_case("OK") {
+            success = true;
+        }
+        if line.eq_ignore_ascii_case("ERROR")
+            || ["ERROR:", "+CME ERROR:", "+CMS ERROR:"].iter().any(|p| {
+                line.get(..p.len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(p))
+            })
+        {
+            return false;
+        }
+    }
+    success
 }
 pub fn decode_ucs2(s: &str) -> String {
     let clean = s.trim().replace(' ', "");
@@ -231,7 +244,9 @@ fn qeng(data: &mut Value, p: &[String]) {
         signal(data, p, "LTE", 11, 12, 14);
     } else if kind == "NR5G-NSA" || kind == "NR5G-SA" {
         data["network_mode"] = json!(kind);
-        if let Some(pci) = p.get(3) {
+        if let Some(pci) = p.get(3)
+            && (kind != "NR5G-NSA" || matches!(text(data, "pcc_pci"), "" | "-"))
+        {
             data["pcc_pci"] = json!(pci)
         }
         if let Some(freq) = p.get(7) {
@@ -682,7 +697,7 @@ pub fn network(raw: &str) -> Value {
         match key {
             "+QUIMSLOT" => out["sim"] = json!(tail.trim()),
             "+CGCONTRDP" if p.len() > 2 && !p[2].is_empty() => out["apn"] = json!(p[2]),
-            "+CGDCONT" if line.contains("1,") && p.len() > 1 => {
+            "+CGDCONT" if p.len() > 1 && p[0] == "1" => {
                 out["pdpType"] = json!(p[1]);
                 if p.len() > 2 && text(&out, "apn") == "-" {
                     out["apn"] = json!(p[2])
@@ -1587,6 +1602,11 @@ mod tests {
             };
             let mut expected = c["expected"].clone();
             if c["kind"] == "dashboard" {
+                // The LTE anchor (PCI 445) remains the PCC in the NSA fixture.
+                if i == 156 {
+                    assert!(raw.contains("29E5B01,445,1850"));
+                    expected["pcc_pci"] = json!("445");
+                }
                 // Preserve the historical Go fixtures, correcting their reversed traffic fields.
                 for (rx, tx) in [
                     ("nr_rx_bytes", "nr_tx_bytes"),
@@ -1717,4 +1737,13 @@ mod tests {
         let zero = "+QNWCFG: \"nr5g_ambr\",\"ctnet\",0,0,0,0\r\nOK\r\n";
         assert!(ambr(zero, "ctnet", 1).is_none());
     }
+}
+
+#[test]
+fn response_codes_and_context_ids_are_exact() {
+    assert!(!ok("TOKYO"));
+    assert!(ok("error log\r\nOK\r\n"));
+    assert!(!ok("OK\r\n+CME ERROR: 10\r\n"));
+    let d = network("+CGDCONT: 1,\"IPV4V6\",\"data\"\r\n+CGDCONT: 11,\"IP\",\"ims\"\r\nOK\r\n");
+    assert_eq!(d["pdpType"], "IPV4V6");
 }

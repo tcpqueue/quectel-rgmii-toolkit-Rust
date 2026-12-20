@@ -15,12 +15,21 @@ impl reqwest::dns::Resolve for HttpResolver {
         Box::pin(async move {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
             let mut resolver = tokio::time::timeout_at(deadline, state.lock()).await?;
-            let ips = resolver
-                .resolve_all(name.as_str(), deadline)
-                .await
-                .ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::TimedOut, "DNS unavailable")
-                })?;
+            let other = resolver
+                .pending
+                .as_ref()
+                .is_some_and(|(host, _)| host != name.as_str());
+            let mut response = resolver.resolve_all(name.as_str(), deadline).await;
+            if other
+                && response.is_none()
+                && resolver.pending.is_none()
+                && tokio::time::Instant::now() < deadline
+            {
+                response = resolver.resolve_all(name.as_str(), deadline).await;
+            }
+            let ips = response.ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "DNS unavailable")
+            })?;
             let addrs: reqwest::dns::Addrs =
                 Box::new(ips.into_iter().map(|ip| std::net::SocketAddr::new(ip, 0)));
             Ok(addrs)

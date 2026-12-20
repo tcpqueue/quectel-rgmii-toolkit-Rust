@@ -24,6 +24,7 @@
     if (!element || element.dataset.mounted) return;
     element.dataset.mounted = '1';
     let timer = null;
+    let inFlight = false;
     const spa = () => global.SimpleAdmin.Spa;
     const active = () => !document.hidden && !!document.querySelector('#page-settings.active') && !!spa() && spa().current() === 'at';
     const app = global.Vue.createApp({
@@ -55,7 +56,9 @@
         },
         async refresh() {
           clearTimeout(timer);
+          if (inFlight) return;
           if (!active() || this.paused) return;
+          inFlight = true;
           try {
             const data = await global.SimpleAdmin.Api.settingsData({ action: 'at_queue' });
             if (!data || !Array.isArray(data.done)) throw new Error('');
@@ -66,6 +69,7 @@
           } catch (_) {
             this.error = this.t('无法读取 AT 队列', 'Cannot read the AT queue');
           } finally {
+            inFlight = false;
             if (active() && !this.paused) timer = setTimeout(() => this.refresh(), 1000);
           }
         }

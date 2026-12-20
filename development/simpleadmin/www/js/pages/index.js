@@ -67,7 +67,7 @@ function getStaticNetworkInfo() {
     ramUsedHuman: '-',
     ramTotalHuman: '-',
     internetConnection: '未连接',
-    lastUpdate: new Date().toLocaleString(),
+    lastUpdate: '-', dashboardFailed: false,
     newRefreshRate: null,
     refreshRate: 2,
     intervalId: null,
@@ -192,6 +192,7 @@ function getStaticNetworkInfo() {
         .finally(() => { this._dashboardInFlight = false; })
         .then((data) => {
           if (!this._dashboardActive || !this.isDashboardPageActive()) return;
+          this.dashboardFailed = false;
           this.applyDashboardData(data || {});
           if (data && data.uptimeParts) {
             this.setUptimeParts(data.uptimeParts);
@@ -200,7 +201,7 @@ function getStaticNetworkInfo() {
         .catch((err) => {
           if (!this._dashboardActive || !this.isDashboardPageActive()) return;
           console.error('dashboard_data error:', err);
-          this.lastUpdate = new Date().toLocaleString();
+          this.dashboardFailed = true;
         });
     },
 

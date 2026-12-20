@@ -85,6 +85,24 @@ fn start() -> Result<()> {
     let options = options()?;
     let data_dir = options.data_dir.clone().unwrap_or_else(default_data_dir);
     fs::create_dir_all(&data_dir)?;
+    // One assistant at a time: a second launch just reopens the running page.
+    let lock = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(data_dir.join("installer.lock"))?;
+    let url_file = data_dir.join("installer.url");
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            let url = fs::read_to_string(&url_file).context("设备助手已在运行")?;
+            #[cfg(windows)]
+            window::activate_existing();
+            anyhow::ensure!(valid_launch_url(&url), "设备助手启动地址无效，请重新打开");
+            return open_url(&url);
+        }
+        Err(TryLockError::Error(e)) => return Err(e.into()),
+    }
     let root = match &options.payload_dir {
         Some(dir) => dir.clone(),
         None => payload::extract(&data_dir.join("runtime"))?,
@@ -93,19 +111,6 @@ fn start() -> Result<()> {
     let development = root.join("development");
     if options.self_test {
         return self_test(&adb, &development);
-    }
-    // One assistant at a time: a second launch just reopens the running page.
-    let lock = File::create(data_dir.join("installer.lock"))?;
-    let url_file = data_dir.join("installer.url");
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(TryLockError::WouldBlock) => {
-            let url = fs::read_to_string(&url_file).context("设备助手已在运行")?;
-            #[cfg(windows)]
-            window::activate_existing();
-            return open_url(url.trim());
-        }
-        Err(TryLockError::Error(e)) => return Err(e.into()),
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -116,9 +121,9 @@ fn start() -> Result<()> {
     let port = listener.local_addr()?.port();
     let token = hex::encode(rand::random::<[u8; 32]>());
     let app = server::App::new(token.clone(), port, adb, development, data_dir.clone());
-    let url = format!("http://127.0.0.1:{port}/?k={token}");
+    let url = app.launch_url();
     write_private(&url_file, &url)?;
-    println!("SimpleAdmin 设备助手：{url}");
+    println!("SimpleAdmin 设备助手：http://127.0.0.1:{port}/");
     if options.browser {
         open_url(&url)?;
     }
@@ -136,7 +141,7 @@ fn start() -> Result<()> {
     });
     let result = if options.window {
         #[cfg(windows)]
-        window::run(app.clone(), url)?;
+        window::run(app.clone())?;
         // The window is gone: stop serving, but do not wait long for unfinished adb work.
         app.shutdown.notify_one();
         let _ = runtime.block_on(async {
@@ -167,6 +172,20 @@ fn write_private(path: &Path, contents: &str) -> Result<()> {
     Ok(())
 }
 
+fn valid_launch_url(url: &str) -> bool {
+    let Some((port, tail)) = url
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|s| s.split_once('/'))
+    else {
+        return false;
+    };
+    port.parse::<u16>()
+        .is_ok_and(|n| n > 0 && n.to_string() == port)
+        && (tail.is_empty()
+            || tail
+                .strip_prefix("?k=")
+                .is_some_and(|t| t.len() == 64 && t.bytes().all(|c| c.is_ascii_hexdigit())))
+}
 fn self_test(adb: &adb::Adb, development: &Path) -> Result<()> {
     for name in [
         "SHA256SUMS",
@@ -238,4 +257,12 @@ fn fatal(message: &str) {
 #[cfg(not(windows))]
 fn fatal(message: &str) {
     eprintln!("{message}");
+}
+
+#[test]
+fn launch_urls_are_loopback_only() {
+    assert!(valid_launch_url("http://127.0.0.1:8080/"));
+    assert!(!valid_launch_url("https://example.invalid/"));
+    assert!(!valid_launch_url("http://127.0.0.1:0/"));
+    assert!(!valid_launch_url("http://127.0.0.1:80/other"));
 }

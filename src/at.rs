@@ -9,7 +9,7 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 
-pub const DASHBOARD: &str = "AT+QSIMSTAT?;+CSQ;+QTEMP;+QUIMSLOT?;+QSPN;+QMAP=\"WWAN\";+QENG=\"servingcell\";+QCAINFO;+QGDNRCNT?;+QGDCNT?;+CGCONTRDP=1;+QRSRP";
+pub const DASHBOARD: &str = "AT+QSIMSTAT?;+CSQ;+QTEMP;+QUIMSLOT?;+QSPN;+QMAP=\"WWAN\";+QENG=\"servingcell\";+QCAINFO;+QGDNRCNT?;+CGCONTRDP=1;+QRSRP";
 pub const AMBR_QNWCFG: &str = "AT+QNWCFG=\"nr5g_ambr\"";
 pub const AMBR_C5GQOS: &str = "AT+C5GQOSRDP";
 pub const SIGNAL: &str = "AT+QTEMP;+QENG=\"servingcell\"";
@@ -65,6 +65,7 @@ struct Request {
     reply: oneshot::Sender<Result<String>>,
 }
 struct Entry {
+    invalidated: bool,
     requested: Instant,
     updated: Option<Instant>,
     response: Arc<str>,
@@ -195,7 +196,11 @@ impl At {
                                 p.execute(&request.command, request.sms.as_deref(), request.timeout)
                             };
                             if result.is_err() {
-                                p.drain(Duration::from_millis(1000));
+                                if !p.disconnected {
+                                    p.capture.store(true, std::sync::atomic::Ordering::Release);
+                                    p.drain(Duration::from_millis(1000));
+                                    p.capture.store(false, std::sync::atomic::Ordering::Release);
+                                }
                                 if p.disconnected {
                                     port = None;
                                 }
@@ -346,6 +351,7 @@ impl At {
                         updated: None,
                         response: Arc::from(policy::PENDING),
                         running: None,
+                        invalidated: false,
                         failed: false,
                     },
                 );
@@ -356,6 +362,7 @@ impl At {
                 receiver.clone()
             } else {
                 let (sender, receiver) = tokio::sync::watch::channel(false);
+                entry.invalidated = false;
                 entry.running = Some(receiver.clone());
                 let this = self.clone();
                 let command = command.to_owned();
@@ -371,7 +378,7 @@ impl At {
                     let mut cache = this.cache.lock().unwrap();
                     if let Some(entry) = cache.get_mut(&command) {
                         entry.response = Arc::from(response);
-                        entry.updated = Some(Instant::now());
+                        entry.updated = (!entry.invalidated).then(Instant::now);
                         entry.running = None;
                         entry.failed = failed;
                     }
@@ -431,6 +438,7 @@ impl At {
     pub async fn invalidate(&self) {
         for entry in self.cache.lock().unwrap().values_mut() {
             entry.updated = None;
+            entry.invalidated = true;
         }
     }
     pub fn start_refresh(&self) {
@@ -496,7 +504,16 @@ fn terminal(raw: &str) -> bool {
     })
 }
 
+struct Capture(Arc<std::sync::atomic::AtomicBool>);
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
 struct Port {
+    capture: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(unix)]
+    _stop: std::os::unix::net::UnixStream,
     #[cfg(unix)]
     path: String,
     rx: std::sync::mpsc::Receiver<Vec<u8>>,
@@ -536,6 +553,9 @@ impl Port {
         }
         let tty = if smd { None } else { Some(reader.try_clone()?) };
         let (tx, rx) = std::sync::mpsc::sync_channel(16);
+        let capture = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let active = capture.clone();
+        let (stop, stopped) = std::os::unix::net::UnixStream::pair()?;
         std::thread::Builder::new()
             .name("at-reader".into())
             .stack_size(64 * 1024)
@@ -543,6 +563,30 @@ impl Port {
                 let mut buf = [0u8; 4096];
                 let mut line = Vec::with_capacity(128);
                 loop {
+                    // Wake on port replacement too, even if the reader is idle after a write error.
+                    let mut fds = [
+                        libc::pollfd {
+                            fd: reader.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: stopped.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    // SAFETY: both live file handles and the two-element buffer outlive poll.
+                    if unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) } < 0 {
+                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                    if fds[1].revents != 0 {
+                        break;
+                    }
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
@@ -558,7 +602,9 @@ impl Port {
                                     }
                                 }
                             }
-                            if tx.send(buf[..n].to_vec()).is_err() {
+                            if active.load(std::sync::atomic::Ordering::Acquire)
+                                && tx.send(buf[..n].to_vec()).is_err()
+                            {
                                 break;
                             }
                         }
@@ -569,6 +615,8 @@ impl Port {
             })?;
         Ok(Self {
             path: path.into(),
+            capture,
+            _stop: stop,
             rx,
             tty,
             _owner: owner,
@@ -643,15 +691,27 @@ impl Port {
         }
         Ok(raw)
     }
-    fn drain(&self, max: Duration) {
+    fn drain(&mut self, max: Duration) {
         let deadline = Instant::now() + max;
         while Instant::now() < deadline {
-            if self.rx.recv_timeout(Duration::from_millis(30)).is_err() {
-                break;
+            match self.rx.recv_timeout(Duration::from_millis(30)) {
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    self.disconnected = true;
+                    break;
+                }
+                Err(_) => break,
             }
         }
     }
     fn write(&mut self, data: &[u8]) -> Result<()> {
+        let result = self.write_inner(data);
+        if result.is_err() {
+            self.disconnected = true;
+        }
+        result
+    }
+    fn write_inner(&mut self, data: &[u8]) -> Result<()> {
         #[cfg(unix)]
         {
             if let Some(file) = &mut self.tty {
@@ -687,7 +747,10 @@ impl Port {
                     out.extend(chunk);
                     let tail = String::from_utf8_lossy(&out[start..]);
                     error |= tail.contains("ERROR");
-                    if (terminal(&tail) && (!prompt || error))
+                    if (tail
+                        .rsplit_once('\n')
+                        .is_some_and(|(complete, _)| terminal(complete))
+                        && (!prompt || error))
                         || (prompt && tail.trim_end().ends_with('>'))
                     {
                         return Ok(String::from_utf8_lossy(&out).into_owned());
@@ -723,7 +786,12 @@ impl Port {
                 return self.execute(send, sms, timeout);
             }
         }
-        self.drain(Duration::from_millis(150));
+        // Only active transactions use the bounded response queue. URCs are
+        // parsed separately even when no command is waiting.
+        while self.rx.try_recv().is_ok() {}
+        self.capture
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _capture = Capture(self.capture.clone());
         self.write(format!("{command}\r\n").as_bytes())?;
         let received = self.receive(
             timeout.unwrap_or_else(|| {
@@ -837,6 +905,7 @@ mod tests {
                     updated: Some(Instant::now()),
                     response: Arc::from("x".repeat(512 * 1024)),
                     running: None,
+                    invalidated: false,
                     failed: false,
                 },
             );
@@ -852,6 +921,7 @@ mod tests {
             updated: Some(Instant::now() - age),
             response: Arc::from("ERROR: AT response timed out"),
             running: None,
+            invalidated: false,
             failed,
         };
         // The identity query is cached for 10 minutes once it answered.
@@ -1075,4 +1145,42 @@ mod tests {
         assert!(!terminal("+QSPN: \"TOKYO\""));
         assert!(terminal("\r\nOK\r\n"));
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn idle_urcs_do_not_block_notifications_and_write_failure_reopens_port() {
+    use std::os::fd::FromRawFd;
+    let (mut master, mut slave) = (0, 0);
+    let mut name = [0 as libc::c_char; 128];
+    assert_eq!(
+        unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                name.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        },
+        0
+    );
+    let path = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) }
+        .to_str()
+        .unwrap();
+    let mut master = unsafe { std::fs::File::from_raw_fd(master) };
+    let _slave = unsafe { std::fs::File::from_raw_fd(slave) };
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let mut port = Port::open(path, Some(notify.clone())).unwrap();
+    for _ in 0..24 {
+        master.write_all(b"+CREG: 1\r\n").unwrap();
+        std::thread::sleep(Duration::from_millis(9));
+    }
+    master.write_all(b"+CMTI: \"ME\",1\r\n").unwrap();
+    tokio::time::timeout(Duration::from_millis(500), notify.notified())
+        .await
+        .unwrap();
+    drop(master);
+    assert!(port.write(b"AT\r\n").is_err());
+    assert!(port.disconnected);
 }

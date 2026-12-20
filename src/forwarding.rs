@@ -573,6 +573,14 @@ impl Forwarder {
             }
         }
         next.validate()?;
+        // Queued jobs refer to indexes. Keep the existing order across edits.
+        next.channels.sort_by_key(|c| {
+            state
+                .settings
+                .channels
+                .iter()
+                .position(|old| old.platform == c.platform)
+        });
         Ok(next)
     }
     pub async fn save(&self, next: Settings) -> Result<Value> {
@@ -596,11 +604,16 @@ impl Forwarder {
             let mut s = self.state.lock().unwrap();
             let reset = s.settings.enabled != next.enabled
                 || s.settings.sms_enabled != next.sms_enabled
-                || s.settings.channels != next.channels
+                || s.settings
+                    .channels
+                    .iter()
+                    .zip(&next.channels)
+                    .any(|(a, b)| a != b && next.sms_platforms.contains(&b.platform))
                 || s.settings.sms_platforms != next.sms_platforms;
             // Outage notices have their own switch and channel list; changing them must not
             // drop queued SMS forwards or forget which messages were already forwarded.
-            let outage_changed = s.settings.outage_enabled != next.outage_enabled
+            let outage_changed = s.settings.channels != next.channels
+                || s.settings.outage_enabled != next.outage_enabled
                 || s.settings.outage_platforms != next.outage_platforms;
             s.settings = next;
             if reset {
@@ -949,6 +962,8 @@ impl Forwarder {
                 .context("unknown platform")?
                 .clone();
             let mut settings = s.settings.clone();
+            settings.enabled = false;
+            settings.outage_enabled = false;
             for c in &mut settings.channels {
                 c.enabled = c.platform == platform;
             }
@@ -1261,3 +1276,39 @@ fn payload(
 #[cfg(test)]
 #[path = "../tests/forwarding/mod.rs"]
 mod tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn outage_channel_edits_preserve_sms_queue() {
+    let d = tempfile::tempdir().unwrap();
+    let f = Forwarder::new(d.path().join("f.json"), Arc::new(Store::new(true)));
+    let mut st = Settings {
+        enabled: true,
+        outage_enabled: true,
+        sms_platforms: vec!["wecom".into()],
+        outage_platforms: vec!["dingtalk".into()],
+        ..Default::default()
+    };
+    for c in &mut st.channels {
+        if c.platform == "wecom" {
+            c.enabled = true;
+            c.url = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=fixture".into()
+        }
+        if c.platform == "dingtalk" {
+            c.enabled = true;
+            c.url = "https://oapi.dingtalk.com/robot/send?access_token=fixture".into()
+        }
+    }
+    st.validate().unwrap();
+    f.save(st.clone()).await.unwrap();
+
+    let gen0 = f.state.lock().unwrap().generation;
+    st.channels
+        .iter_mut()
+        .find(|c| c.platform == "dingtalk")
+        .unwrap()
+        .url
+        .push('2');
+    f.save(st).await.unwrap();
+    assert_eq!(gen0, f.state.lock().unwrap().generation);
+}

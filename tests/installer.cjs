@@ -85,6 +85,44 @@ function portDefinitions(dir) {
       assert(!fs.existsSync(path.join(dir,'installed/bridge0_mac')),'default install must not change MAC');
       assert.equal(fs.readFileSync(path.join(dir,'installed/http_port'),'utf8'),'80\n');
     });
+    check('uninstall cleans project configuration without executing previously installed helpers',()=>{
+      const dir=fixture('uninstall');
+      const installed=path.join(dir,'installed');
+      for(const item of ['web_port.sh','runtime_processes.sh']) fs.writeFileSync(path.join(installed,item),'exit 77\n');
+      fs.writeFileSync(path.join(installed,'http_port'),'8181\n');
+      fs.writeFileSync(path.join(installed,'unrelated'),'keep');
+      const result=run(dir,`
+source "$2/package/uninstall_simpleadmin_rust.sh"
+SIMPLEADMIN_DIR="$2/installed"; ROOT_BIN="$2/bin"; POST_BOOT_FILE="$2/post_boot"
+stop_service() { :; }; remove_unit() { :; }; stop_fallback_process() { :; }
+iptables() { echo "$*" >> "$TRACE"; }
+remove_simpleadmin_files`);
+      status(result,0);
+      assert(!fs.existsSync(path.join(installed,'forwarding.json')));
+      assert(!fs.existsSync(path.join(installed,'simpleadmin.auth')));
+      assert(fs.existsSync(path.join(installed,'unrelated')));
+      assert(fs.readFileSync(path.join(dir,'trace'),'utf8').includes('-D INPUT -p tcp --dport 8181 -j SA_WEB_8181'));
+    });
+    check('first installation needs explicit Web credentials',()=>{
+      const dir=fixture('first');
+      fs.unlinkSync(path.join(dir,'installed/simpleadmin.auth'));
+      status(run(dir,'main'),1);
+      assert(!fs.existsSync(path.join(dir,'trace')));
+    });
+    check('failed upgrade restores the old web tree, program and port',()=>{
+      const dir=fixture('rollback');
+      fs.writeFileSync(path.join(dir,'installed/simpleadmin-httpd'),'old');
+      fs.mkdirSync(path.join(dir,'installed/www'));
+      fs.writeFileSync(path.join(dir,'installed/www/original'),'old-site');
+      fs.writeFileSync(path.join(dir,'installed/http_port'),'8101\n');
+      status(run(dir,'SIMPLEADMIN_HTTP_PORT=8102; restart_services(){ fail "fixture"; }; wait_for_web(){ :; }; main'),1);
+      assert.equal(fs.readFileSync(path.join(dir,'installed/simpleadmin-httpd'),'utf8'),'old');
+      assert.equal(fs.readFileSync(path.join(dir,'installed/www/original'),'utf8'),'old-site');
+      assert.equal(fs.readFileSync(path.join(dir,'installed/http_port'),'utf8'),'8101\n');
+      assert.equal(fs.statSync(path.join(dir,'installed')).mode&0o777,0o755);
+      assert(!fs.existsSync(path.join(dir,'installed/start_simpleadmin.sh')));
+      assert(!fs.readdirSync(path.join(dir,'installed')).some(n=>n.startsWith('.previous.')));
+    });
     check('invalid installation credentials stop before remount or service stop',()=>{
       const dir=fixture('invalid-credentials');
       fs.writeFileSync(path.join(dir,'package/install-credentials.json'),'{"web_password":"do-not-log-secret"}');
@@ -95,7 +133,7 @@ function portDefinitions(dir) {
       assert(!fs.existsSync(path.join(dir,'trace')));
       assert(!result.stdout.includes('do-not-log-secret') && !result.stderr.includes('do-not-log-secret'));
     });
-    check('credentials are validated before writes and applied before root default initialization',()=>{
+    check('credentials are checked before writes and no default root password is installed',()=>{
       const dir=fixture('credentials-order');
       const input='{"web_username":"owner","web_password":"do-not-log-secret"}';
       fs.writeFileSync(path.join(dir,'package/install-credentials.json'),input);
@@ -104,7 +142,7 @@ function portDefinitions(dir) {
       manifest(path.join(dir,'package'));
       const result=run(dir,'main'); status(result,0);
       assert.equal(fs.readFileSync(path.join(dir,'received'),'utf8'),input);
-      assert.equal(fs.readFileSync(path.join(dir,'trace'),'utf8'),'CHECK\n-o remount,rw /\nSTOP\nCREDENTIALS\nROOT_DEFAULT\nSTART\n-o remount,ro /\n');
+      assert.equal(fs.readFileSync(path.join(dir,'trace'),'utf8'),'CHECK\n-o remount,rw /\nSTOP\nCREDENTIALS\nSTART\n-o remount,ro /\n');
       assert(!fs.existsSync(path.join(dir,'package/install-credentials.json')));
       assert(!result.stdout.includes('do-not-log-secret') && !result.stderr.includes('do-not-log-secret'));
     });
@@ -117,6 +155,7 @@ function portDefinitions(dir) {
       const result=run(dir,'main'); status(result,1);
       const trace=fs.readFileSync(path.join(dir,'trace'),'utf8');
       assert(trace.endsWith('-o remount,ro /\n'));
+      assert(!fs.existsSync(path.join(dir,'package/install-credentials.json')));
       assert(!trace.includes('BAD_ROOT_INIT') && !trace.includes('START'));
     });
     check('custom port is persisted, preserved by upgrade, and can be changed',()=>{
@@ -210,7 +249,7 @@ install_systemd_unit`,'installer-test',root,dir],{encoding:'utf8',timeout:20000}
       status(result,0);
       assert.ok(fs.existsSync(path.join(dir,'units/simpleadmin-httpd.service')));
       assert.ok(fs.existsSync(path.join(dir,'units/multi-user.target.wants/simpleadmin-httpd.service')));
-      assert.match(fs.readFileSync(path.join(dir,'units/simpleadmin-ota.service'),'utf8'),/ExecStart=\/bin\/bash \/tmp\/simpleadmin-ota-run.sh/);
+      assert.match(fs.readFileSync(path.join(dir,'units/simpleadmin-ota.service'),'utf8'),/ExecStart=\/bin\/bash \/tmp\/simpleadmin-ota\/simpleadmin-ota-run.sh/);
       assert.ok(!fs.existsSync(path.join(dir,'units/multi-user.target.wants/simpleadmin-ota.service')));
     });
     check('systemd and fallback share firewall setup; insertion failure is not swallowed',()=>{
@@ -219,7 +258,8 @@ install_systemd_unit`,'installer-test',root,dir],{encoding:'utf8',timeout:20000}
       for(const ok of [true,false]) {
         const result=spawnSync('sh',['-c',definitions+`\niptables() { echo "$*"; case "$1" in -C) return 1;; -I) return ${ok?0:1};; esac; }; open_web_port`],{encoding:'utf8'});
         status(result,ok?0:1);
-        assert.match(result.stdout,/-I INPUT 1 -p tcp --dport 80 -j ACCEPT/);
+        assert.match(result.stdout,/-I INPUT 1 -p tcp --dport 80 -j SA_WEB_80/);
+        assert(!result.stdout.includes('--dport 80 -j ACCEPT'));
       }
     });
     check('occupied socket cannot be mistaken for free when PID lookup fails',()=>{
@@ -227,7 +267,7 @@ install_systemd_unit`,'installer-test',root,dir],{encoding:'utf8',timeout:20000}
       const definitions=portDefinitions(dir);
       status(spawnSync('sh',['-c',definitions+'\nweb_listener_inodes() { echo 123; }; web_owner_pids() { :; }; stop_known_web_conflicts() { :; }; sleep() { :; }; wait_for_web_port_free'],{encoding:'utf8'}),1);
     });
-    check('custom port preserves existing cellular HTTP blocking ahead of ACCEPT',()=>{
+    check('custom port uses a complete management allowlist regardless of firmware rule shape',()=>{
       const dir=fixture('cellular-firewall'); status(run(dir,'install_fallback_scripts'),0);
       fs.writeFileSync(path.join(dir,'installed/http_port'),'8080\n');
       fs.mkdirSync(path.join(dir,'rmnet_data0'));
@@ -244,19 +284,24 @@ install_systemd_unit`,'installer-test',root,dir],{encoding:'utf8',timeout:20000}
         }; open_web_port`],{encoding:'utf8'});
         status(result,0);
         const calls=fs.readFileSync(trace,'utf8');
-        assert.equal(calls.includes('-I INPUT 1 -i rmnet_data0 -p tcp --dport 8080 -j DROP'),blocked);
-        if(blocked) assert(calls.indexOf('-j ACCEPT')<calls.lastIndexOf('-I INPUT 1 -i rmnet_data0'),'cellular DROP must end up before general ACCEPT');
+        assert(!calls.includes('--dport 8080 -j ACCEPT'));
+        assert(calls.includes('-A SA_WEB_8080 -i bridge0 -j ACCEPT'));
+        assert(calls.includes('-A SA_WEB_8080 -i lo -j ACCEPT'));
+        assert(!calls.includes('rmnet'));
+        assert(calls.includes('-A SA_WEB_8080 -j DROP'));
+        assert(calls.indexOf('-A SA_WEB_8080 -j DROP') < calls.indexOf('-I INPUT 1'));
       }
     });
     check('process cleanup rejects stale PIDs, adbd and command substring matches',()=>{
       const dir=fixture('process-identity');
       const proc=path.join(dir,'proc'); fs.mkdirSync(proc);
-      const entries=[['11','/sbin/adbd','adbd'],['12','/bin/sh','sh -c cat /dev/ttyIN'],['13','/usr/bin/awk','awk cat /dev/ttyIN'],['14','/usrdata/simpleadmin/simpleadmin-httpd','simpleadmin-httpd']];
+      const entries=[['11','/sbin/adbd','adbd'],['12','/bin/sh','sh -c cat /dev/ttyIN'],['13','/usr/bin/awk','awk cat /dev/ttyIN'],['14','/usrdata/simpleadmin/simpleadmin-httpd','simpleadmin-httpd'],['15','/bin/busybox','busybox cat /dev/ttyIN'],['16','/bin/busybox','busybox sh /dev/ttyIN']];
       for(const [pid,exe,args] of entries){fs.mkdirSync(path.join(proc,pid));fs.symlinkSync(exe,path.join(proc,pid,'exe'));fs.writeFileSync(path.join(proc,pid,'cmdline'),args.replaceAll(' ','\0'));}
       const helper=fs.readFileSync(path.join(root,'development/simpleadmin/runtime_processes.sh'),'utf8').replaceAll('/proc/',proc+'/');
-      for(const pid of ['0','1','-1','11','12','13','9999']) {
+      for(const pid of ['0','1','-1','11','12','13','16','9999']) {
         status(spawnSync('sh',['-c',helper+'\nruntime_kind '+pid],{encoding:'utf8'}),1);
       }
+      status(spawnSync('sh',['-c',helper+'\nruntime_kind 15'],{encoding:'utf8'}),0);
       const result=spawnSync('sh',['-c',helper+'\nruntime_kind 14'],{encoding:'utf8'});status(result,0);assert.equal(result.stdout.trim(),'server');
     });
     for(const mode of ['healthy','unhealthy','no-autostart']) {

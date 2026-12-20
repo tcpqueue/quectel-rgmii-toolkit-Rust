@@ -1,6 +1,7 @@
 function fetchSMS() {
   return {
     smsEnabled: false,
+        sending: false, deleting: false, savedSmsSettings: null,
     smsView: 'inbox',
     selectSmsView(view) {
       if (!['inbox','compose'].includes(view)) return;
@@ -22,21 +23,28 @@ function fetchSMS() {
       try {
         const response=await SimpleAdmin.Api.request('/api/forwarding');const data=await response.json();
         if (!response.ok) throw new Error(data.error || '读取设置失败');
-        this.smsEnabled=data.sms_enabled;this.deleteAfterDay=data.delete_after_day;this.pendingDeletes=data.cleanup.pending;this.smsSettingsLoaded=true;
+        this.smsEnabled=data.sms_enabled;this.deleteAfterDay=data.delete_after_day;this.pendingDeletes=data.cleanup.pending;
+        this.savedSmsSettings = {smsEnabled: this.smsEnabled, deleteAfterDay: this.deleteAfterDay};
+        this.smsSettingsLoaded = true;
         this.smsSettingsMessage=data.cleanup.clock_paused ? SimpleAdmin.Lang.t('系统时间异常，自动删除已延后') : (data.cleanup.error || '');
         if (this.smsEnabled) {await this.requestSMS({force:true});this.startSMSAutoRefresh();} else {this.stopSMSAutoRefresh();this.clearData();}
       } catch(error) {this.smsSettingsMessage=error.message;} finally {this.smsSettingsLoading=false;}
     },
     async saveSmsSettings() {
+      if (this.smsSettingsSaving || this.smsSettingsLoading) return;
       this.smsSettingsSaving=true;this.smsSettingsMessage='';
       try {
         const response=await SimpleAdmin.Api.request('/api/sms/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:this.smsEnabled,delete_after_day:this.deleteAfterDay})});const data=await response.json();
         if (!response.ok) throw new Error(data.error || '保存失败');
         this.smsEnabled=data.sms_enabled;this.deleteAfterDay=data.delete_after_day;this.pendingDeletes=data.cleanup.pending;
+        this.savedSmsSettings = {smsEnabled: this.smsEnabled, deleteAfterDay: this.deleteAfterDay};
         this.smsSettingsMessage=SimpleAdmin.Lang.t('已保存');
         window.dispatchEvent(new CustomEvent('simpleadmin:sms-settings'));
         if (this.smsEnabled) {await this.requestSMS({force:true});this.startSMSAutoRefresh();} else {this.stopSMSAutoRefresh();this.clearData();}
-      } catch(error) {this.smsSettingsMessage=error.message;} finally {this.smsSettingsSaving=false;}
+      } catch(error) {
+        if (this.savedSmsSettings) Object.assign(this, this.savedSmsSettings);
+        this.smsSettingsMessage = error.message;
+      } finally { this.smsSettingsSaving = false; }
     },
     isLoading: false,
     messages: [],
@@ -143,10 +151,7 @@ function fetchSMS() {
       return String(text || '')
         .replace(/\r\n/g, '\n')
         .replace(/\r/g, '\n')
-        .replace(/[\v\f\u0085\u2028\u2029]/g, '\n')
-        .replace(/\\r\\n/g, '\n')
-        .replace(/\\n/g, '\n')
-        .replace(/\\r/g, '\n');
+        .replace(/[\v\f\u0085\u2028\u2029]/g, '\n');
     },
 
     normalizeMessageLines(text, textLines = []) {
@@ -418,6 +423,7 @@ function fetchSMS() {
     },
 
     async deleteSelectedSMS() {
+      if (this.deleting) return;
       if (this.selectedMessages.length === 0) {
         console.warn('没有选中的短信');
         return;
@@ -442,22 +448,31 @@ function fetchSMS() {
       }
 
       try {
+        this.deleting = true;
         for (const [storage, messages] of banks) {
-          await SimpleAdmin.Api.smsData({
+          const result = await SimpleAdmin.Api.smsData({
             action: 'delete_indices', storage,
             indices: messages.flatMap(message => message.indices).join(','),
             fingerprints: messages.map(message => message.fingerprint).join(',')
           });
+          if (result?.ok === false) throw new Error(result.error || '删除失败');
         }
       } catch (error) {
         this.showNotification(error.message || '删除失败，正在刷新短信', 'warning');
       } finally {
-        this.selectedMessages = [];
-        this.requestSMS({ force: true });
+        try { await this.requestSMS({force:true,keepSelection:true}); }
+        catch (error) { this.showNotification(error.message, 'warning'); }
+        finally { this.deleting = false; }
       }
     },
 
     async sendSMS() {
+      if (this.sending) return;
+      this.sending = true;
+      try { await this.sendOnce(); } finally { this.sending = false; }
+    },
+
+    async sendOnce() {
       if (!this.phoneNumber || !this.messageToSend) {
         this.showNotification('号码或内容不能为空', 'warning');
         return;
@@ -469,10 +484,10 @@ function fetchSMS() {
           this.showNotification('未检测到 SIM 卡', 'danger');
           return;
         }
-      } catch { }
+      } catch (error) { this.showNotification(error.message,'warning'); return; }
 
-      try {
-        const result = await SimpleAdmin.Api.smsData({
+          try {
+            const result = await SimpleAdmin.Api.smsData({
           action: 'send',
           number: this.phoneNumber,
           message: this.messageToSend
@@ -494,7 +509,8 @@ function fetchSMS() {
       n.dataset.simpleadminI18nKey = message;
       n.className = `alert alert-${type}`;
       n.style.display = 'block';
-      setTimeout(() => { n.style.display = 'none'; }, 3000);
+      clearTimeout(this.noticeTimer);
+          this.noticeTimer = setTimeout(() => { n.style.display = 'none'; }, 5000);
     },
 
     init() {
